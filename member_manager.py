@@ -32,20 +32,41 @@ def save_json(filename, data):
 
 def parse_date(value):
     try:
-        return datetime.fromisoformat(
+        result = datetime.fromisoformat(
             value.replace("Z", "+00:00")
         )
+
+        if result.tzinfo is None:
+            result = result.replace(tzinfo=timezone.utc)
+
+        return result
+
     except (ValueError, TypeError, AttributeError):
         return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def normalize_username(value):
+    if not isinstance(value, str):
+        return ""
+
+    return value.strip().lstrip("@").lower()
 
 
 def main():
     members = load_json(MEMBERS_FILE, {})
     added = load_json(ADDED_FILE, [])
+    old_usernames = load_json(USERNAMES_FILE, [])
 
     if not isinstance(members, dict):
         raise ValueError("ساختار members.json نامعتبر است.")
 
+    if not isinstance(added, list):
+        added = []
+
+    if not isinstance(old_usernames, list):
+        old_usernames = []
+
+    # کاربران قبلاً اضافه‌شده
     added_ids = set()
     added_usernames = set()
 
@@ -53,12 +74,22 @@ def main():
         if isinstance(item, dict):
             if item.get("user_id") is not None:
                 added_ids.add(str(item["user_id"]))
-            if item.get("username"):
-                added_usernames.add(
-                    str(item["username"]).lstrip("@").lower()
-                )
+
+            username = normalize_username(item.get("username"))
+            if username:
+                added_usernames.add(username)
+
         elif isinstance(item, str):
-            added_usernames.add(item.lstrip("@").lower())
+            username = normalize_username(item)
+            if username:
+                added_usernames.add(username)
+
+    # یوزرنیم‌های موجود در فهرست قبلی
+    old_set = {
+        normalize_username(item)
+        for item in old_usernames
+        if normalize_username(item)
+    }
 
     ranked = []
 
@@ -67,15 +98,20 @@ def main():
             continue
 
         user_id = str(info.get("id") or key)
-        username = info.get("username")
+        username = normalize_username(info.get("username"))
 
         if not username:
             continue
 
-        username = str(username).strip().lstrip("@")
-        username_key = username.lower()
+        # حذف افراد قبلاً اضافه‌شده
+        if user_id in added_ids:
+            continue
 
-        if user_id in added_ids or username_key in added_usernames:
+        if username in added_usernames:
+            continue
+
+        # حذف یوزرنیم‌های فهرست قبلی
+        if username in old_set:
             continue
 
         ranked.append({
@@ -84,6 +120,7 @@ def main():
             "last_seen": parse_date(info.get("last_seen")),
         })
 
+    # جدیدترین پیام‌ها در اولویت هستند
     ranked.sort(
         key=lambda item: item["last_seen"],
         reverse=True,
@@ -97,22 +134,27 @@ def main():
         if item["id"] in seen_ids:
             continue
 
-        if item["username"].lower() in seen_usernames:
+        if item["username"] in seen_usernames:
             continue
 
         selected.append("@" + item["username"])
-        seen_ids.add(item["id"])
-        seen_usernames.add(item["username"].lower())
 
-        if len(selected) == LIMIT:
+        seen_ids.add(item["id"])
+        seen_usernames.add(item["username"])
+
+        if len(selected) >= LIMIT:
             break
 
     save_json(USERNAMES_FILE, selected)
 
     print("--------------------------------")
-    print("آخرین کاربران فعال گروه")
+    print("MONITOR MEMBER MANAGER")
+    print("--------------------------------")
+    print("کل اعضای ثبت‌شده:", len(members))
+    print("اعضای دارای یوزرنیم:", len(ranked))
+    print("تعداد یوزرنیم‌های قدیمی:", len(old_set))
+    print("تعداد افراد قبلاً اضافه‌شده:", len(added_ids))
     print("تعداد انتخاب‌شده:", len(selected))
-    print("تعداد حذف‌شده به دلیل سابقه ادد:", len(added_ids))
     print("فایل خروجی:", USERNAMES_FILE)
     print("--------------------------------")
 
