@@ -1,5 +1,3 @@
-
-
 import asyncio
 import json
 import os
@@ -44,6 +42,7 @@ DRY_RUN = False                       # True = شبیه‌سازی بدون اد
 REMOVE_ADDED_FROM_INPUT_FILE = True   # True = حذف کاربر اددشده از usernames.json
 
 # --- تایم‌بندی ضدبلاک (حدود هر ۱۵ دقیقه ۱۰ نفر) ---
+CHECK_TIMEOUT = 10.0    # حداکثر زمان مجاز چک هر یوزرنیم (ثانیه)
 CHECK_DELAY = 1.2         # وقفه بین چک کردن هر یوزرنیم (ثانیه)
 MIN_ADD_DELAY = 75        # حداقل وقفه بین دو ادد موفق (ثانیه)
 MAX_ADD_DELAY = 105       # حداکثر وقفه بین دو ادد موفق (ثانیه)
@@ -155,7 +154,7 @@ def load_usernames() -> list[str]:
 
 
 def remove_username_from_input_file(target_username: str) -> None:
-    """حذف یوزرنیم اددشده از فایل usernames.json با حفظ ترتیب باقی‌مانده‌ها."""
+    """حذف یوزرنیم از فایل usernames.json با حفظ ترتیب باقی‌مانده‌ها."""
     if not os.path.exists(INPUT_FILE):
         return
 
@@ -297,17 +296,21 @@ def remove_retryable_error(progress: dict, username: str) -> None:
 
 def finalize_added_user(
     username: str,
-    user_id: int,
+    user_id: int | None,
     progress: dict,
     added_users: list[dict],
     remove_from_input: bool = True,
+    source: str | None = None,
 ) -> None:
-    """هم کاربر را به added_users.json اضافه می‌کند و هم از لیست‌های انتظار/ورودی حذف می‌کند."""
+    """کاربر را در added_users.json و progress['added'] ثبت و از لیست‌های دیگر حذف می‌کند."""
     added_record = {
         "username": username,
         "user_id": user_id,
         "added_at": utc_now_iso(),
     }
+    if source:
+        added_record["source"] = source
+
     append_unique_entry(added_users, added_record, username, user_id=user_id)
     append_unique_entry(progress["added"], added_record, username, user_id=user_id)
     remove_from_valid(progress, username, user_id=user_id)
@@ -342,8 +345,12 @@ def get_known_valid_usernames(progress: dict) -> set[str]:
     return known
 
 
-async def resolve_user_entity(client: TelegramClient, username: str) -> tuple[User, InputUser]:
-    entity = await client.get_entity(username)
+async def resolve_user_entity(
+    client: TelegramClient,
+    username: str,
+    timeout: float = CHECK_TIMEOUT,
+) -> tuple[User, InputUser]:
+    entity = await asyncio.wait_for(client.get_entity(username), timeout=timeout)
     if not isinstance(entity, User) or not getattr(entity, "id", None):
         raise ValueError("موجودیت دریافت‌شده کاربر تلگرام نیست یا شناسه معتبر ندارد.")
 
@@ -374,7 +381,7 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
         print(f"[CHECK {index + 1}/{len(usernames)}] @{username}", flush=True)
 
         try:
-            user_obj, _ = await resolve_user_entity(client, username)
+            user_obj, _ = await resolve_user_entity(client, username, timeout=CHECK_TIMEOUT)
             record = {
                 "username": username,
                 "user_id": user_obj.id,
@@ -410,7 +417,20 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
             save_json(PROGRESS_FILE, progress)
             await asyncio.sleep(wait_sec)
 
-        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+        except (asyncio.TimeoutError, TimeoutError):
+            print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s] @{username} -> moving to added and skipping to next.")
+            finalize_added_user(
+                username=username,
+                user_id=None,
+                progress=progress,
+                added_users=added_users,
+                remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
+                source="check_timeout_10s",
+            )
+            index += 1
+            await asyncio.sleep(CHECK_DELAY)
+
+        except (ConnectionError, OSError) as exc:
             err_name = type(exc).__name__
             upsert_retryable_error(progress, username, err_name, str(exc))
             save_json(PROGRESS_FILE, progress)
@@ -490,7 +510,7 @@ async def add_phase(
             if not DRY_RUN:
                 finalize_added_user(
                     username=username,
-                    user_id=user_id or 0,
+                    user_id=user_id,
                     progress=progress,
                     added_users=added_users,
                     remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
@@ -503,7 +523,17 @@ async def add_phase(
             continue
 
         if not access_hash or not user_id:
-            resolved_user, resolved_input = await resolve_user_entity(client, username)
+            try:
+                resolved_user, resolved_input = await resolve_user_entity(
+                    client,
+                    username,
+                    timeout=CHECK_TIMEOUT,
+                )
+            except (asyncio.TimeoutError, TimeoutError):
+                print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s ON RESOLVE] @{username} -> skipping in phase 2.")
+                q_idx += 1
+                continue
+
             user_id = resolved_user.id
             access_hash = resolved_input.access_hash
 
