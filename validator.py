@@ -376,4 +376,42 @@ async def main():
 
         for u in usernames:
             if u.lower() in valid_by_key:
-                valid_queue
+            
+        # مرحله ۲: ساخت فهرست کاربران معتبر
+        valid_queue = []
+        valid_by_key = {}
+
+        for item in progress["valid"]:
+            u = _item_username(item)
+            if u:
+                valid_by_key[u] = item
+
+        for username in usernames:
+            key = username.lower()
+            if key in valid_by_key:
+                valid_queue.append(valid_by_key[key])
+
+        print("--------------------------------", flush=True)
+        print(f"TOTAL USERNAMES: {len(usernames)}", flush=True)
+        print(f"VALID USERNAMES: {len(valid_queue)}", flush=True)
+        print(f"ALREADY ADDED: {len(progress['added'])}", flush=True)
+        print(f"SKIPPED: {len(progress['skipped'])}", flush=True)
+        print(f"FAILED: {len(progress['failed'])}", flush=True)
+        print(f"DRY RUN: {DRY_RUN}", flush=True)
+        print("VALIDATION FINISHED", flush=True)
+        print("--------------------------------", flush=True)
+
+        save_json(PROGRESS_FILE, progress)
+
+    finally:
+        await client.disconnect()
+        print("[INFO] Telegram disconnected", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except Exception as exc:
+        print(f"[FATAL ERROR] {type(exc).__name__}: {exc}", flush=True)
+        raise
+
