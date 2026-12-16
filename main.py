@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.utils import get_peer_id
 
 # Telegram settings
 API_ID = int(os.environ["TG_API_ID"])
@@ -16,9 +15,12 @@ SESSION = os.environ["TG_SESSION"]
 # Source group
 SOURCE_GROUP = -1001930293711
 
-# Storage files
+# Files
 STATE_FILE = "state.json"
 MEMBERS_FILE = "members.json"
+
+# First run: scan only the latest 200 messages
+FIRST_RUN_LIMIT = 200
 
 
 def load_json(filename, default):
@@ -50,67 +52,96 @@ async def main():
 
     await client.start()
 
-    group = await client.get_entity(SOURCE_GROUP)
+    try:
+        group = await client.get_entity(SOURCE_GROUP)
 
-    print(f"Monitoring group: {group.title}")
-    print(f"Last processed message ID: {last_message_id}")
+        print(f"Monitoring group: {group.title}")
+        print(f"Last processed ID: {last_message_id}")
 
-    processed = 0
+        if last_message_id == 0:
+            print("First run: scanning latest 200 messages")
 
-    async for message in client.iter_messages(
-        group,
-        min_id=last_message_id,
-        reverse=True
-    ):
-        # Advance checkpoint even for messages without a human sender
-        state["last_message_id"] = message.id
+            messages = client.iter_messages(
+                group,
+                limit=FIRST_RUN_LIMIT,
+                reverse=True
+            )
+        else:
+            print("Scanning new messages")
 
-        if message.sender_id is None:
-            continue
+            messages = client.iter_messages(
+                group,
+                min_id=last_message_id,
+                reverse=True
+            )
 
-        sender = await message.get_sender()
+        processed = 0
 
-        # Ignore bots and non-user accounts
-        if not sender or not hasattr(sender, "first_name"):
-            continue
+        async for message in messages:
 
-        if getattr(sender, "bot", False):
-            continue
+            # Update checkpoint
+            state["last_message_id"] = message.id
 
-        user_id = str(sender.id)
-        now = datetime.now(timezone.utc).isoformat()
+            if not message.sender_id:
+                continue
 
-        if user_id not in members:
-            members[user_id] = {
-                "id": sender.id,
-                "first_name": sender.first_name or "",
-                "last_name": getattr(sender, "last_name", "") or "",
-                "username": getattr(sender, "username", None),
-                "first_seen": now,
-                "last_seen": now,
-                "message_count": 0
-            }
+            sender = await message.get_sender()
 
-        member = members[user_id]
+            # Only real human users
+            if sender is None:
+                continue
 
-        member["first_name"] = sender.first_name or ""
-        member["last_name"] = getattr(sender, "last_name", "") or ""
-        member["username"] = getattr(sender, "username", None)
-        member["last_seen"] = (
-            message.date.astimezone(timezone.utc).isoformat()
-        )
-        member["message_count"] += 1
+            if not hasattr(sender, "first_name"):
+                continue
 
-        processed += 1
+            if getattr(sender, "bot", False):
+                continue
 
-    save_json(STATE_FILE, state)
-    save_json(MEMBERS_FILE, members)
+            user_id = str(sender.id)
 
-    print(f"New human messages processed: {processed}")
-    print(f"Total recorded users: {len(members)}")
-    print(f"Last message ID: {state['last_message_id']}")
+            if user_id not in members:
+                members[user_id] = {
+                    "id": sender.id,
+                    "first_name": sender.first_name or "",
+                    "last_name": getattr(sender, "last_name", "") or "",
+                    "username": getattr(sender, "username", None),
+                    "first_seen": datetime.now(
+                        timezone.utc
+                    ).isoformat(),
+                    "last_seen": None,
+                    "message_count": 0
+                }
 
-    await client.disconnect()
+            member = members[user_id]
+
+            member["first_name"] = sender.first_name or ""
+            member["last_name"] = getattr(
+                sender, "last_name", ""
+            ) or ""
+
+            member["username"] = getattr(
+                sender, "username", None
+            )
+
+            member["last_seen"] = (
+                message.date.astimezone(
+                    timezone.utc
+                ).isoformat()
+            )
+
+            member["message_count"] += 1
+
+            processed += 1
+
+        save_json(STATE_FILE, state)
+        save_json(MEMBERS_FILE, members)
+
+        print(f"Processed human messages: {processed}")
+        print(f"Total recorded users: {len(members)}")
+        print(f"Last message ID: {state['last_message_id']}")
+
+    finally:
+        await client.disconnect()
 
 
 if __name__ == "__main__":
