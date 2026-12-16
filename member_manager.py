@@ -3,8 +3,6 @@ import json
 import os
 
 MEMBERS_FILE = "members.json"
-PROCESSED_FILE = "processed.json"
-CONSENT_FILE = "consented_users.json"
 USERNAMES_FILE = "usernames.json"
 
 
@@ -16,7 +14,6 @@ def load_json(filename, default):
         with open(filename, "r", encoding="utf-8") as file:
             return json.load(file)
     except (json.JSONDecodeError, OSError):
-        print(f"خطا در خواندن {filename}")
         return default
 
 
@@ -31,8 +28,6 @@ def save_json(filename, data):
 
 def main():
     members = load_json(MEMBERS_FILE, {})
-    processed = load_json(PROCESSED_FILE, {})
-    consented = load_json(CONSENT_FILE, {})
 
     unique_members = {}
 
@@ -42,29 +37,29 @@ def main():
         if user_id not in unique_members:
             unique_members[user_id] = info
 
-    usernames = []
-    seen = set()
+    ranked_users = []
 
-    for user_id, info in unique_members.items():
-        if not info.get("username"):
+    for info in unique_members.values():
+        username = info.get("username")
+
+        if not username:
             continue
 
-        username = "@" + info["username"].lstrip("@")
-        normalized = username.lower()
+        ranked_users.append((
+            int(info.get("message_count", 0)),
+            "@" + username.lstrip("@")
+        ))
 
-        if normalized not in seen:
-            seen.add(normalized)
-            usernames.append(username)
+    ranked_users.sort(key=lambda item: item[0], reverse=True)
+
+    usernames = [username for count, username in ranked_users]
 
     save_json(USERNAMES_FILE, usernames)
 
     print("--------------------------------")
-    print("تعداد کل کاربران:", len(unique_members))
-    print("تعداد یوزرنیم‌های استخراج‌شده:", len(usernames))
-    print("تعداد کاربران دارای رضایت:", len(consented))
+    print("تعداد یوزرنیم‌ها:", len(usernames))
+    print("مرتب‌سازی از بیشترین پیام به کمترین")
     print("--------------------------------")
-
-    print("فایل usernames.json با موفقیت ذخیره شد.")
 
 
 if __name__ == "__main__":
