@@ -50,6 +50,11 @@ jobs:
           TG_TARGET_GROUP: ${{ secrets.TG_TARGET_GROUP }}
         run: python validator.py
 
+      - name: Check generated files
+        run: |
+          ls -la
+          test -f progress.json || echo "WARNING: progress.json was not created"
+
       - name: Save collected data
         run: |
           git config user.name "github-actions[bot]"
@@ -57,6 +62,12 @@ jobs:
 
           git add state.json members.json processed.json consented_users.json usernames.json progress.json
 
-          git diff --cached --quiet || git commit -m "Update Telegram group data"
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Telegram group data"
+          else
+            echo "No changes to commit"
+          fi
 
-          git push
+          git push origin HEAD:main
+
+          echo "PUSH COMPLETED"
