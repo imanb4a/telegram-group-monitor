@@ -1,0 +1,379 @@
+import asyncio
+import json
+import os
+import random
+import re
+import tempfile
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+from telethon import TelegramClient
+from telethon.errors import (
+    FloodWaitError,
+    InputUserDeactivatedError,
+    UserChannelsTooMuchError,
+    UserNotMutualContactError,
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+    UserPrivacyRestrictedError,
+)
+from telethon.sessions import StringSession
+from telethon.tl.functions.channels import InviteToChannelRequest
+from telethon.tl.types import InputPeerUser, InputUser, User
+
+# --- اطلاعات اتصال از متغیرهای محیطی ---
+API_ID = int(os.environ["TG_API_ID"])
+API_HASH = os.environ["TG_API_HASH"]
+SESSION = os.environ["TG_SESSION"]
+TARGET_GROUP = os.environ.get("TG_TARGET_GROUP", "cutimant")
+
+SESSION_NAME = StringSession(SESSION)
+
+INPUT_FILE = "usernames.json"
+PROGRESS_FILE = "progress.json"
+
+# --- حالت اجرا و تایم‌بندی ضدبلاک ---
+DRY_RUN = True            # True = فقط بررسی و شبیه‌سازی بدون ادد واقعی | False = ادد واقعی
+CHECK_DELAY = 1.2         # وقفه کوتاه بین بررسی هر یوزرنیم (ثانیه)
+MIN_ADD_DELAY = 25        # حداقل وقفه بین دو ادد موفق (ثانیه)
+MAX_ADD_DELAY = 50        # حداکثر وقفه بین دو ادد موفق (ثانیه)
+BATCH_SIZE = 8            # تعداد ادد موفق در هر دسته قبل از استراحت طولانی‌تر
+BATCH_PAUSE = 360         # استراحت پس از هر دسته (۳۶۰ ثانیه = ۶ دقیقه)
+MAX_ADDS_PER_RUN = 30     # سقف ادد موفق در هر بار اجرا برای حفظ سلامت حساب
+
+# قوانین یوزرنیم تلگرام: شروع با حرف انگلیسی، پایان با حرف یا عدد، طول ۵ تا ۳۲ کاراکتر، بدون __
+TG_USERNAME_REGEX = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]$")
+
+PERMANENT_SKIP_ERRORS = (
+    UsernameInvalidError,
+    UsernameNotOccupiedError,
+    UserPrivacyRestrictedError,
+    UserNotMutualContactError,
+    UserChannelsTooMuchError,
+    InputUserDeactivatedError,
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def resolve_group_target(target):
+    if isinstance(target, int):
+        return target
+    s = str(target).strip()
+    if s.startswith(("http://", "https://", "t.me/", "telegram.me/")):
+        normalized = s if s.startswith(("http://", "https://")) else f"https://{s}"
+        parsed = urlparse(normalized)
+        path_parts = [p for p in parsed.path.split("/") if p and p != "s"]
+        if path_parts:
+            s = path_parts[0]
+    s = s.lstrip("@").strip()
+    if s.lstrip("-").isdigit():
+        return int(s)
+    return s
+
+
+def validate_username_format(raw_username: str) -> str:
+    cleaned = raw_username.strip().lstrip("@")
+    if not cleaned or "__" in cleaned or not TG_USERNAME_REGEX.match(cleaned):
+        raise ValueError(f"فرمت یوزرنیم نامعتبر است: {raw_username!r}")
+    return cleaned
+
+
+def load_usernames() -> list[str]:
+    """بررسی ساختار usernames.json، اعتبارسنجی فرمت و حذف تکراری‌ها با حفظ ترتیب."""
+    if not os.path.exists(INPUT_FILE):
+        raise FileNotFoundError(f"فایل {INPUT_FILE} یافت نشد.")
+
+    try:
+        with open(INPUT_FILE, "r", encoding="utf-8") as file:
+            raw = json.load(file)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"مشکل در خواندن یا ساختار JSON فایل {INPUT_FILE}: {exc}") from exc
+
+    if not isinstance(raw, list) or len(raw) == 0:
+        raise ValueError("usernames.json باید یک لیست JSON غیرخالی باشد.")
+
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str):
+            raise ValueError(f"آیتم ایندکس {idx} در {INPUT_FILE} باید رشته باشد.")
+
+        username = validate_username_format(item)
+        key = username.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(username)
+
+    return result
+
+
+def load_progress() -> dict:
+    default = {
+        "valid": [],
+        "added": [],
+        "skipped": [],
+        "retryable_errors": [],
+        "failed": [],
+    }
+    if not os.path.exists(PROGRESS_FILE):
+        return default
+
+    try:
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"فایل {PROGRESS_FILE} خراب یا نامعتبر است: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"ساختار {PROGRESS_FILE} باید دیکشنری باشد.")
+
+    for key in default:
+        if key not in data or not isinstance(data[key], list):
+            data[key] = []
+
+    return data
+
+
+def save_json(path: str, data: dict) -> None:
+    """ذخیره اتمیک فایل JSON با فایل موقت، flush و fsync."""
+    directory = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(directory, exist_ok=True)
+
+    fd, temp_path = tempfile.mkstemp(
+        dir=directory,
+        prefix="tmp_",
+        suffix=".json",
+    )
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(
+                data,
+                file,
+                ensure_ascii=False,
+                indent=2,
+            )
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.replace(temp_path, path)
+
+    except Exception:
+        if os.path.exists(temp_path):
+            try:
+                os.remove(temp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _item_username(entry) -> str | None:
+    if isinstance(entry, str):
+        return entry.strip().lstrip("@").lower()
+    if isinstance(entry, dict) and entry.get("username"):
+        return str(entry["username"]).strip().lstrip("@").lower()
+    return None
+
+
+def _item_user_id(entry) -> int | None:
+    if isinstance(entry, dict) and entry.get("user_id") is not None:
+        try:
+            return int(entry["user_id"])
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def is_duplicate_entry(bucket: list, username: str, user_id: int | None = None) -> bool:
+    u_key = username.strip().lstrip("@").lower()
+    for item in bucket:
+        existing_u = _item_username(item)
+        existing_id = _item_user_id(item)
+        if existing_u and existing_u == u_key:
+            return True
+        if user_id is not None and existing_id is not None and existing_id == user_id:
+            return True
+    return False
+
+
+def append_unique_entry(bucket: list, entry, username: str, user_id: int | None = None) -> bool:
+    if is_duplicate_entry(bucket, username, user_id=user_id):
+        return False
+    bucket.append(entry)
+    return True
+
+
+def upsert_retryable_error(progress: dict, username: str, error_type: str, detail: str, user_id: int | None = None) -> None:
+    u_key = username.lower()
+    now_str = utc_now_iso()
+    for item in progress["retryable_errors"]:
+        if isinstance(item, dict) and _item_username(item) == u_key:
+            item["attempts"] = int(item.get("attempts", 1)) + 1
+            item["last_error_type"] = error_type
+            item["last_error"] = detail
+            item["updated_at"] = now_str
+            if user_id is not None:
+                item["user_id"] = user_id
+            return
+
+    progress["retryable_errors"].append({
+        "username": username,
+        "user_id": user_id,
+        "attempts": 1,
+        "last_error_type": error_type,
+        "last_error": detail,
+        "updated_at": now_str,
+    })
+
+
+def remove_retryable_error(progress: dict, username: str) -> None:
+    u_key = username.lower()
+    progress["retryable_errors"] = [
+        item for item in progress["retryable_errors"]
+        if _item_username(item) != u_key
+    ]
+
+
+def get_permanently_handled_usernames(progress: dict) -> set[str]:
+    handled: set[str] = set()
+    for bucket_name in ("added", "skipped", "failed"):
+        for item in progress[bucket_name]:
+            u = _item_username(item)
+            if u:
+                handled.add(u)
+    return handled
+
+
+def get_known_valid_usernames(progress: dict) -> set[str]:
+    known: set[str] = set()
+    for item in progress["valid"]:
+        u = _item_username(item)
+        if u:
+            known.add(u)
+    return known
+
+
+async def resolve_user_entity(client: TelegramClient, username: str) -> tuple[User, InputUser]:
+    entity = await client.get_entity(username)
+    if not isinstance(entity, User) or not getattr(entity, "id", None):
+        raise ValueError("موجودیت دریافت‌شده کاربر تلگرام نیست یا شناسه معتبر ندارد.")
+
+    if isinstance(entity, InputUser):
+        input_user = entity
+    elif isinstance(entity, InputPeerUser):
+        input_user = InputUser(user_id=entity.user_id, access_hash=entity.access_hash)
+    else:
+        input_user = InputUser(user_id=entity.id, access_hash=entity.access_hash)
+
+    return entity, input_user
+
+
+async def main():
+    usernames = load_usernames()
+    progress = load_progress()
+
+    client = TelegramClient(
+        SESSION_NAME,
+        API_ID,
+        API_HASH,
+    )
+
+    session_added = 0
+
+    try:
+        print("[INFO] Connecting to Telegram...")
+        await client.start()
+        print("[OK] Connected")
+
+        group_target = resolve_group_target(TARGET_GROUP)
+        group_input = await client.get_input_entity(group_target)
+        print(f"[INFO] Target group resolved ({group_target}) | Total unique usernames: {len(usernames)} | DRY_RUN={DRY_RUN}")
+
+        # مرحله ۱: شناسایی یوزرنیم‌های معتبر با حفظ ترتیب فایل
+        index = 0
+        while index < len(usernames):
+            username = usernames[index]
+            u_key = username.lower()
+            handled = get_permanently_handled_usernames(progress)
+            known_valid = get_known_valid_usernames(progress)
+
+            if u_key in handled or u_key in known_valid:
+                index += 1
+                continue
+
+            print(f"[CHECK {index + 1}/{len(usernames)}] @{username}", flush=True)
+
+            try:
+                user_obj, input_user = await resolve_user_entity(client, username)
+                record = {
+                    "username": username,
+                    "user_id": user_obj.id,
+                    "access_hash": user_obj.access_hash,
+                    "checked_at": utc_now_iso(),
+                }
+                append_unique_entry(progress["valid"], record, username, user_id=user_obj.id)
+                remove_retryable_error(progress, username)
+                save_json(PROGRESS_FILE, progress)
+
+                print(f"[VALID] @{username} (id={user_obj.id})")
+                index += 1
+                await asyncio.sleep(CHECK_DELAY)
+
+            except PERMANENT_SKIP_ERRORS as exc:
+                reason = type(exc).__name__
+                append_unique_entry(
+                    progress["skipped"],
+                    {"username": username, "reason": reason, "at": utc_now_iso()},
+                    username,
+                )
+                remove_retryable_error(progress, username)
+                save_json(PROGRESS_FILE, progress)
+
+                print(f"[SKIP-PERMANENT] @{username} -> {reason}")
+                index += 1
+                await asyncio.sleep(CHECK_DELAY)
+
+            except FloodWaitError as exc:
+                wait_sec = exc.seconds + 5
+                print(f"[FLOOD WAIT] {exc.seconds}s requested. Sleeping {wait_sec}s then retrying @{username}...")
+                upsert_retryable_error(progress, username, "FloodWaitError", f"Wait {exc.seconds}s")
+                save_json(PROGRESS_FILE, progress)
+                await asyncio.sleep(wait_sec)
+
+            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                err_name = type(exc).__name__
+                upsert_retryable_error(progress, username, err_name, str(exc))
+                save_json(PROGRESS_FILE, progress)
+
+                print(f"[TEMP-ERROR] @{username} ({err_name}): {exc}")
+                index += 1
+                await asyncio.sleep(CHECK_DELAY * 2)
+
+            except Exception as exc:
+                err_name = type(exc).__name__
+                append_unique_entry(
+                    progress["failed"],
+                    {"username": username, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
+                    username,
+                )
+                save_json(PROGRESS_FILE, progress)
+
+                print(f"[ERROR] @{username} ({err_name}): {exc}")
+                index += 1
+                await asyncio.sleep(CHECK_DELAY)
+
+        # مرحله ۲: ادد کردن کاربران معتبر به گروه با تایم‌بندی ضدبلاک
+        valid_queue = []
+        valid_by_key = {}
+        for item in progress["valid"]:
+            u = _item_username(item)
+            if u:
+                valid_by_key[u] = item
+
+        for u in usernames:
+            if u.lower() in valid_by_key:
+                valid_queue
