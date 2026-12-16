@@ -32,14 +32,20 @@ SESSION_NAME = StringSession(SESSION)
 INPUT_FILE = "usernames.json"
 PROGRESS_FILE = "progress.json"
 
-# --- حالت اجرا و تایم‌بندی ضدبلاک ---
-DRY_RUN = True            # True = فقط بررسی و شبیه‌سازی بدون ادد واقعی | False = ادد واقعی
-CHECK_DELAY = 1.2         # وقفه کوتاه بین بررسی هر یوزرنیم (ثانیه)
+# --- حالت اجرا ---
+# "check" = فقط چک و ذخیره valid در progress.json
+# "add"   = فقط ادد کردن کاربران موجود در valid به گروه
+# "both"  = ابتدا چک کامل انجام می‌شود و پس از آن ادد شروع می‌شود
+RUN_MODE = "both"
+DRY_RUN = False           # True = شبیه‌سازی ادد بدون دعوت واقعی | False = ادد واقعی
+
+# --- تنظیمات تایم‌بندی ضدبلاک ---
+CHECK_DELAY = 1.2         # وقفه بین چک کردن هر یوزرنیم (ثانیه)
 MIN_ADD_DELAY = 25        # حداقل وقفه بین دو ادد موفق (ثانیه)
 MAX_ADD_DELAY = 50        # حداکثر وقفه بین دو ادد موفق (ثانیه)
-BATCH_SIZE = 8            # تعداد ادد موفق در هر دسته قبل از استراحت طولانی‌تر
+BATCH_SIZE = 8            # تعداد ادد موفق در هر دسته
 BATCH_PAUSE = 360         # استراحت پس از هر دسته (۳۶۰ ثانیه = ۶ دقیقه)
-MAX_ADDS_PER_RUN = 30     # سقف ادد موفق در هر بار اجرا برای حفظ سلامت حساب
+MAX_ADDS_PER_RUN = 30     # سقف ادد موفق در هر اجرا
 
 # قوانین یوزرنیم تلگرام: شروع با حرف انگلیسی، پایان با حرف یا عدد، طول ۵ تا ۳۲ کاراکتر، بدون __
 TG_USERNAME_REGEX = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]$")
@@ -272,7 +278,215 @@ async def resolve_user_entity(client: TelegramClient, username: str) -> tuple[Us
     return entity, input_user
 
 
+async def check_phase(client: TelegramClient, usernames: list[str], progress: dict) -> None:
+    """مرحله ۱: بررسی و شناسایی کاربران معتبر با حفظ ترتیب فایل."""
+    print("[PHASE 1] Starting username check...")
+    index = 0
+    while index < len(usernames):
+        username = usernames[index]
+        u_key = username.lower()
+        handled = get_permanently_handled_usernames(progress)
+        known_valid = get_known_valid_usernames(progress)
+
+        if u_key in handled or u_key in known_valid:
+            index += 1
+            continue
+
+        print(f"[CHECK {index + 1}/{len(usernames)}] @{username}", flush=True)
+
+        try:
+            user_obj, _ = await resolve_user_entity(client, username)
+            record = {
+                "username": username,
+                "user_id": user_obj.id,
+                "access_hash": user_obj.access_hash,
+                "checked_at": utc_now_iso(),
+            }
+            append_unique_entry(progress["valid"], record, username, user_id=user_obj.id)
+            remove_retryable_error(progress, username)
+            save_json(PROGRESS_FILE, progress)
+
+            print(f"[VALID] @{username} (id={user_obj.id})")
+            index += 1
+            await asyncio.sleep(CHECK_DELAY)
+
+        except PERMANENT_SKIP_ERRORS as exc:
+            reason = type(exc).__name__
+            append_unique_entry(
+                progress["skipped"],
+                {"username": username, "reason": reason, "at": utc_now_iso()},
+                username,
+            )
+            remove_retryable_error(progress, username)
+            save_json(PROGRESS_FILE, progress)
+
+            print(f"[SKIP-PERMANENT] @{username} -> {reason}")
+            index += 1
+            await asyncio.sleep(CHECK_DELAY)
+
+        except FloodWaitError as exc:
+            wait_sec = exc.seconds + 5
+            print(f"[FLOOD WAIT] {exc.seconds}s requested. Sleeping {wait_sec}s then retrying @{username}...")
+            upsert_retryable_error(progress, username, "FloodWaitError", f"Wait {exc.seconds}s")
+            save_json(PROGRESS_FILE, progress)
+            await asyncio.sleep(wait_sec)
+
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+            err_name = type(exc).__name__
+            upsert_retryable_error(progress, username, err_name, str(exc))
+            save_json(PROGRESS_FILE, progress)
+
+            print(f"[TEMP-ERROR] @{username} ({err_name}): {exc}")
+            index += 1
+            await asyncio.sleep(CHECK_DELAY * 2)
+
+        except Exception as exc:
+            err_name = type(exc).__name__
+            append_unique_entry(
+                progress["failed"],
+                {"username": username, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
+                username,
+            )
+            save_json(PROGRESS_FILE, progress)
+
+            print(f"[ERROR] @{username} ({err_name}): {exc}")
+            index += 1
+            await asyncio.sleep(CHECK_DELAY)
+
+    print(f"[PHASE 1 DONE] Total valid users in progress: {len(progress['valid'])}")
+
+
+async def add_phase(client: TelegramClient, usernames: list[str], progress: dict, group_input) -> int:
+    """مرحله ۲: ادد کردن کاربران تاییدشده (valid) به گروه با تایم‌بندی ضدبلاک."""
+    print(f"[PHASE 2] Starting group invite phase (DRY_RUN={DRY_RUN})...")
+    session_added = 0
+
+    valid_by_key = {}
+    for item in progress["valid"]:
+        u = _item_username(item)
+        if u:
+            valid_by_key[u] = item
+
+    # حفظ ترتیب اصلی کاربران در usernames.json و افزودن موارد valid خارج از ترتیب در صورت وجود
+    ordered_keys = []
+    seen_keys = set()
+    for u in usernames:
+        k = u.lower()
+        if k in valid_by_key and k not in seen_keys:
+            seen_keys.add(k)
+            ordered_keys.append(k)
+    for k in valid_by_key:
+        if k not in seen_keys:
+            seen_keys.add(k)
+            ordered_keys.append(k)
+
+    q_idx = 0
+    while q_idx < len(ordered_keys):
+        if not DRY_RUN and session_added >= MAX_ADDS_PER_RUN:
+            print(f"[CAP REACHED] Reached MAX_ADDS_PER_RUN={MAX_ADDS_PER_RUN}. Run again later to continue.")
+            break
+
+        entry = valid_by_key[ordered_keys[q_idx]]
+        username = entry.get("username") or ordered_keys[q_idx]
+        user_id = _item_user_id(entry)
+        access_hash = entry.get("access_hash")
+
+        already_added = is_duplicate_entry(progress["added"], username, user_id=user_id)
+        already_skipped = is_duplicate_entry(progress["skipped"], username, user_id=user_id)
+
+        if already_added or already_skipped:
+            q_idx += 1
+            continue
+
+        if not access_hash or not user_id:
+            resolved_user, resolved_input = await resolve_user_entity(client, username)
+            user_id = resolved_user.id
+            access_hash = resolved_input.access_hash
+
+        input_user = InputUser(user_id=int(user_id), access_hash=int(access_hash))
+
+        if DRY_RUN:
+            print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) to group.")
+            q_idx += 1
+            await asyncio.sleep(0.5)
+            continue
+
+        try:
+            await client(InviteToChannelRequest(
+                channel=group_input,
+                users=[input_user],
+            ))
+
+            session_added += 1
+            append_unique_entry(
+                progress["added"],
+                {"username": username, "user_id": user_id, "added_at": utc_now_iso()},
+                username,
+                user_id=user_id,
+            )
+            remove_retryable_error(progress, username)
+            save_json(PROGRESS_FILE, progress)
+
+            print(f"[ADDED #{session_added}] @{username} (id={user_id})")
+            q_idx += 1
+
+            if session_added < MAX_ADDS_PER_RUN:
+                if session_added % BATCH_SIZE == 0:
+                    print(f"[BATCH PAUSE] Sleeping {BATCH_PAUSE}s after {BATCH_SIZE} adds...")
+                    await asyncio.sleep(BATCH_PAUSE)
+                else:
+                    delay = random.uniform(MIN_ADD_DELAY, MAX_ADD_DELAY)
+                    print(f"[WAIT] Sleeping {delay:.1f}s before next add...")
+                    await asyncio.sleep(delay)
+
+        except FloodWaitError as exc:
+            wait_sec = exc.seconds + 10
+            print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s before retrying @{username}...")
+            upsert_retryable_error(progress, username, "FloodWaitError", f"Add wait {exc.seconds}s", user_id=user_id)
+            save_json(PROGRESS_FILE, progress)
+            await asyncio.sleep(wait_sec)
+
+        except PERMANENT_SKIP_ERRORS as exc:
+            reason = type(exc).__name__
+            append_unique_entry(
+                progress["skipped"],
+                {"username": username, "user_id": user_id, "reason": reason, "at": utc_now_iso()},
+                username,
+                user_id=user_id,
+            )
+            save_json(PROGRESS_FILE, progress)
+            print(f"[SKIP ADD] @{username} -> {reason}")
+            q_idx += 1
+            await asyncio.sleep(random.uniform(3, 6))
+
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+            err_name = type(exc).__name__
+            upsert_retryable_error(progress, username, err_name, str(exc), user_id=user_id)
+            save_json(PROGRESS_FILE, progress)
+            print(f"[TEMP ADD ERROR] @{username} ({err_name}): {exc}")
+            q_idx += 1
+            await asyncio.sleep(random.uniform(10, 20))
+
+        except Exception as exc:
+            err_name = type(exc).__name__
+            append_unique_entry(
+                progress["failed"],
+                {"username": username, "user_id": user_id, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
+                username,
+                user_id=user_id,
+            )
+            save_json(PROGRESS_FILE, progress)
+            print(f"[ADD ERROR] @{username} ({err_name}): {exc}")
+            q_idx += 1
+            await asyncio.sleep(random.uniform(5, 10))
+
+    return session_added
+
+
 async def main():
+    if RUN_MODE not in ("check", "add", "both"):
+        raise ValueError("RUN_MODE باید یکی از مقادیر 'check'، 'add' یا 'both' باشد.")
+
     usernames = load_usernames()
     progress = load_progress()
 
@@ -291,192 +505,16 @@ async def main():
 
         group_target = resolve_group_target(TARGET_GROUP)
         group_input = await client.get_input_entity(group_target)
-        print(f"[INFO] Target group resolved ({group_target}) | Total unique usernames: {len(usernames)} | DRY_RUN={DRY_RUN}")
+        print(
+            f"[INFO] Target group: {group_target} | Unique usernames: {len(usernames)} | "
+            f"RUN_MODE={RUN_MODE} | DRY_RUN={DRY_RUN}"
+        )
 
-        # مرحله ۱: شناسایی یوزرنیم‌های معتبر با حفظ ترتیب فایل
-        index = 0
-        while index < len(usernames):
-            username = usernames[index]
-            u_key = username.lower()
-            handled = get_permanently_handled_usernames(progress)
-            known_valid = get_known_valid_usernames(progress)
+        if RUN_MODE in ("check", "both"):
+            await check_phase(client, usernames, progress)
 
-            if u_key in handled or u_key in known_valid:
-                index += 1
-                continue
-
-            print(f"[CHECK {index + 1}/{len(usernames)}] @{username}", flush=True)
-
-            try:
-                user_obj, input_user = await resolve_user_entity(client, username)
-                record = {
-                    "username": username,
-                    "user_id": user_obj.id,
-                    "access_hash": user_obj.access_hash,
-                    "checked_at": utc_now_iso(),
-                }
-                append_unique_entry(progress["valid"], record, username, user_id=user_obj.id)
-                remove_retryable_error(progress, username)
-                save_json(PROGRESS_FILE, progress)
-
-                print(f"[VALID] @{username} (id={user_obj.id})")
-                index += 1
-                await asyncio.sleep(CHECK_DELAY)
-
-            except PERMANENT_SKIP_ERRORS as exc:
-                reason = type(exc).__name__
-                append_unique_entry(
-                    progress["skipped"],
-                    {"username": username, "reason": reason, "at": utc_now_iso()},
-                    username,
-                )
-                remove_retryable_error(progress, username)
-                save_json(PROGRESS_FILE, progress)
-
-                print(f"[SKIP-PERMANENT] @{username} -> {reason}")
-                index += 1
-                await asyncio.sleep(CHECK_DELAY)
-
-            except FloodWaitError as exc:
-                wait_sec = exc.seconds + 5
-                print(f"[FLOOD WAIT] {exc.seconds}s requested. Sleeping {wait_sec}s then retrying @{username}...")
-                upsert_retryable_error(progress, username, "FloodWaitError", f"Wait {exc.seconds}s")
-                save_json(PROGRESS_FILE, progress)
-                await asyncio.sleep(wait_sec)
-
-            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
-                err_name = type(exc).__name__
-                upsert_retryable_error(progress, username, err_name, str(exc))
-                save_json(PROGRESS_FILE, progress)
-
-                print(f"[TEMP-ERROR] @{username} ({err_name}): {exc}")
-                index += 1
-                await asyncio.sleep(CHECK_DELAY * 2)
-
-            except Exception as exc:
-                err_name = type(exc).__name__
-                append_unique_entry(
-                    progress["failed"],
-                    {"username": username, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
-                    username,
-                )
-                save_json(PROGRESS_FILE, progress)
-
-                print(f"[ERROR] @{username} ({err_name}): {exc}")
-                index += 1
-                await asyncio.sleep(CHECK_DELAY)
-
-        # مرحله ۲: ادد کردن کاربران معتبر به گروه با تایم‌بندی ضدبلاک
-        valid_queue = []
-        valid_by_key = {}
-        for item in progress["valid"]:
-            u = _item_username(item)
-            if u:
-                valid_by_key[u] = item
-
-        for u in usernames:
-            if u.lower() in valid_by_key:
-                valid_queue.append(valid_by_key[u.lower()])
-
-        q_idx = 0
-        while q_idx < len(valid_queue):
-            if session_added >= MAX_ADDS_PER_RUN:
-                print(f"[CAP REACHED] Reached MAX_ADDS_PER_RUN={MAX_ADDS_PER_RUN}. Run again later to continue.")
-                break
-
-            entry = valid_queue[q_idx]
-            username = entry["username"]
-            user_id = entry.get("user_id")
-            access_hash = entry.get("access_hash")
-
-            already_added = is_duplicate_entry(progress["added"], username, user_id=user_id)
-            already_skipped = is_duplicate_entry(progress["skipped"], username, user_id=user_id)
-
-            if already_added or already_skipped:
-                q_idx += 1
-                continue
-
-            if not access_hash or not user_id:
-                _, resolved_input = await resolve_user_entity(client, username)
-                user_id = resolved_input.user_id
-                access_hash = resolved_input.access_hash
-
-            input_user = InputUser(user_id=int(user_id), access_hash=int(access_hash))
-
-            if DRY_RUN:
-                print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) to group.")
-                q_idx += 1
-                await asyncio.sleep(0.5)
-                continue
-
-            try:
-                await client(InviteToChannelRequest(
-                    channel=group_input,
-                    users=[input_user],
-                ))
-
-                session_added += 1
-                append_unique_entry(
-                    progress["added"],
-                    {"username": username, "user_id": user_id, "added_at": utc_now_iso()},
-                    username,
-                    user_id=user_id,
-                )
-                remove_retryable_error(progress, username)
-                save_json(PROGRESS_FILE, progress)
-
-                print(f"[ADDED #{session_added}] @{username} (id={user_id})")
-                q_idx += 1
-
-                if session_added < MAX_ADDS_PER_RUN:
-                    if session_added % BATCH_SIZE == 0:
-                        print(f"[BATCH PAUSE] Sleeping {BATCH_PAUSE}s after {BATCH_SIZE} adds...")
-                        await asyncio.sleep(BATCH_PAUSE)
-                    else:
-                        delay = random.uniform(MIN_ADD_DELAY, MAX_ADD_DELAY)
-                        print(f"[WAIT] Sleeping {delay:.1f}s before next add...")
-                        await asyncio.sleep(delay)
-
-            except FloodWaitError as exc:
-                wait_sec = exc.seconds + 10
-                print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s before retrying @{username}...")
-                upsert_retryable_error(progress, username, "FloodWaitError", f"Add wait {exc.seconds}s", user_id=user_id)
-                save_json(PROGRESS_FILE, progress)
-                await asyncio.sleep(wait_sec)
-
-            except PERMANENT_SKIP_ERRORS as exc:
-                reason = type(exc).__name__
-                append_unique_entry(
-                    progress["skipped"],
-                    {"username": username, "user_id": user_id, "reason": reason, "at": utc_now_iso()},
-                    username,
-                    user_id=user_id,
-                )
-                save_json(PROGRESS_FILE, progress)
-                print(f"[SKIP ADD] @{username} -> {reason}")
-                q_idx += 1
-                await asyncio.sleep(random.uniform(3, 6))
-
-            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
-                err_name = type(exc).__name__
-                upsert_retryable_error(progress, username, err_name, str(exc), user_id=user_id)
-                save_json(PROGRESS_FILE, progress)
-                print(f"[TEMP ADD ERROR] @{username} ({err_name}): {exc}")
-                q_idx += 1
-                await asyncio.sleep(random.uniform(10, 20))
-
-            except Exception as exc:
-                err_name = type(exc).__name__
-                append_unique_entry(
-                    progress["failed"],
-                    {"username": username, "user_id": user_id, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
-                    username,
-                    user_id=user_id,
-                )
-                save_json(PROGRESS_FILE, progress)
-                print(f"[ADD ERROR] @{username} ({err_name}): {exc}")
-                q_idx += 1
-                await asyncio.sleep(random.uniform(5, 10))
+        if RUN_MODE in ("add", "both"):
+            session_added = await add_phase(client, usernames, progress, group_input)
 
         print("--------------------------------")
         print("RUN FINISHED")
