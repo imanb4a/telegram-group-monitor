@@ -1,11 +1,11 @@
 
 import json
 import os
-from datetime import datetime, timezone
 
 MEMBERS_FILE = "members.json"
 PROCESSED_FILE = "processed.json"
 CONSENT_FILE = "consented_users.json"
+USERNAMES_FILE = "usernames.json"
 
 
 def load_json(filename, default):
@@ -42,30 +42,29 @@ def main():
         if user_id not in unique_members:
             unique_members[user_id] = info
 
-    eligible = []
+    usernames = []
+    seen = set()
 
     for user_id, info in unique_members.items():
-        if user_id not in consented:
+        if not info.get("username"):
             continue
 
-        if user_id in processed:
-            continue
+        username = "@" + info["username"].lstrip("@")
+        normalized = username.lower()
 
-        eligible.append({
-            "id": int(user_id),
-            "username": info.get("username"),
-            "first_name": info.get("first_name", ""),
-            "last_name": info.get("last_name", ""),
-            "status": "consented"
-        })
+        if normalized not in seen:
+            seen.add(normalized)
+            usernames.append(username)
 
+    save_json(USERNAMES_FILE, usernames)
+
+    print("--------------------------------")
     print("تعداد کل کاربران:", len(unique_members))
-    print("کاربران دارای رضایت:", len(consented))
-    print("کاربران آماده بررسی:", len(eligible))
+    print("تعداد یوزرنیم‌های استخراج‌شده:", len(usernames))
+    print("تعداد کاربران دارای رضایت:", len(consented))
+    print("--------------------------------")
 
-    save_json(PROCESSED_FILE, processed)
-
-    print("مدیریت فهرست با موفقیت انجام شد.")
+    print("فایل usernames.json با موفقیت ذخیره شد.")
 
 
 if __name__ == "__main__":
