@@ -10,7 +10,7 @@ SESSION = os.environ["TG_SESSION"]
 SOURCE_GROUP = -1001930293711
 
 # First run: scan latest 500 messages
-FIRST_RUN_LIMIT = 500
+FIRST_RUN_LIMIT = 200
 
 # Storage files
 MEMBERS_FILE = "members.json"
