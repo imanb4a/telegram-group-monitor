@@ -350,7 +350,10 @@ async def resolve_user_entity(
     username: str,
     timeout: float = CHECK_TIMEOUT,
 ) -> tuple[User, InputUser]:
+    print(f"    -> calling get_entity(@{username})...", flush=True)
     entity = await asyncio.wait_for(client.get_entity(username), timeout=timeout)
+    print(f"    -> got entity for @{username}", flush=True)
+
     if not isinstance(entity, User) or not getattr(entity, "id", None):
         raise ValueError("موجودیت دریافت‌شده کاربر تلگرام نیست یا شناسه معتبر ندارد.")
 
@@ -364,9 +367,23 @@ async def resolve_user_entity(
     return entity, input_user
 
 
+async def reset_client_connection(client: TelegramClient) -> None:
+    """ریست اتصال تلگرام پس از تایم‌اوت برای جلوگیری از قفل ماندن ارتباط."""
+    print("    -> resetting Telegram connection after timeout...", flush=True)
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=5.0)
+    except Exception:
+        pass
+    try:
+        await asyncio.wait_for(client.connect(), timeout=10.0)
+        print("    -> reconnected", flush=True)
+    except Exception as exc:
+        print(f"    -> reconnect warning: {exc}", flush=True)
+
+
 async def check_phase(client: TelegramClient, usernames: list[str], progress: dict, added_users: list[dict]) -> None:
     """مرحله ۱: بررسی و شناسایی کاربران معتبر با حفظ ترتیب فایل."""
-    print("[PHASE 1] Starting username check...")
+    print("[PHASE 1] Starting username check...", flush=True)
     index = 0
     while index < len(usernames):
         username = usernames[index]
@@ -392,7 +409,7 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
             remove_retryable_error(progress, username)
             save_json(PROGRESS_FILE, progress)
 
-            print(f"[VALID] @{username} (id={user_obj.id})")
+            print(f"[VALID] @{username} (id={user_obj.id})", flush=True)
             index += 1
             await asyncio.sleep(CHECK_DELAY)
 
@@ -406,19 +423,25 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
             remove_retryable_error(progress, username)
             save_json(PROGRESS_FILE, progress)
 
-            print(f"[SKIP-PERMANENT] @{username} -> {reason}")
+            print(f"[SKIP-PERMANENT] @{username} -> {reason}", flush=True)
             index += 1
             await asyncio.sleep(CHECK_DELAY)
 
         except FloodWaitError as exc:
             wait_sec = exc.seconds + 5
-            print(f"[FLOOD WAIT] {exc.seconds}s requested. Sleeping {wait_sec}s then retrying @{username}...")
+            print(f"[FLOOD WAIT] {exc.seconds}s requested on @{username}.", flush=True)
             upsert_retryable_error(progress, username, "FloodWaitError", f"Wait {exc.seconds}s")
             save_json(PROGRESS_FILE, progress)
-            await asyncio.sleep(wait_sec)
+
+            if exc.seconds > 60:
+                print(f"[SKIP-TEMP FLOOD] @{username} -> flood wait > 60s, moving to next.", flush=True)
+                index += 1
+                await asyncio.sleep(CHECK_DELAY * 2)
+            else:
+                await asyncio.sleep(wait_sec)
 
         except (asyncio.TimeoutError, TimeoutError):
-            print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s] @{username} -> moving to added and skipping to next.")
+            print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s] @{username} -> moving to added and skipping to next.", flush=True)
             finalize_added_user(
                 username=username,
                 user_id=None,
@@ -428,6 +451,7 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
                 source="check_timeout_10s",
             )
             index += 1
+            await reset_client_connection(client)
             await asyncio.sleep(CHECK_DELAY)
 
         except (ConnectionError, OSError) as exc:
@@ -435,8 +459,9 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
             upsert_retryable_error(progress, username, err_name, str(exc))
             save_json(PROGRESS_FILE, progress)
 
-            print(f"[TEMP-ERROR] @{username} ({err_name}): {exc}")
+            print(f"[TEMP-ERROR] @{username} ({err_name}): {exc}", flush=True)
             index += 1
+            await reset_client_connection(client)
             await asyncio.sleep(CHECK_DELAY * 2)
 
         except Exception as exc:
@@ -448,11 +473,11 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
             )
             save_json(PROGRESS_FILE, progress)
 
-            print(f"[ERROR] @{username} ({err_name}): {exc}")
+            print(f"[ERROR] @{username} ({err_name}): {exc}", flush=True)
             index += 1
             await asyncio.sleep(CHECK_DELAY)
 
-    print(f"[PHASE 1 DONE] Pending valid users in queue: {len(progress['valid'])}")
+    print(f"[PHASE 1 DONE] Pending valid users in queue: {len(progress['valid'])}", flush=True)
 
 
 async def add_phase(
@@ -463,7 +488,7 @@ async def add_phase(
     group_input,
 ) -> int:
     """مرحله ۲: ادد کردن کاربران معتبر به گروه، افزودن به added_users.json و حذف از لیست‌ها."""
-    print(f"[PHASE 2] Starting group invite phase (DRY_RUN={DRY_RUN})...")
+    print(f"[PHASE 2] Starting group invite phase (DRY_RUN={DRY_RUN})...", flush=True)
     session_added = 0
 
     valid_by_key = {}
@@ -487,7 +512,7 @@ async def add_phase(
     q_idx = 0
     while q_idx < len(ordered_keys):
         if not DRY_RUN and session_added >= MAX_ADDS_PER_RUN:
-            print(f"[CAP REACHED] Reached MAX_ADDS_PER_RUN={MAX_ADDS_PER_RUN}. Run again later to continue.")
+            print(f"[CAP REACHED] Reached MAX_ADDS_PER_RUN={MAX_ADDS_PER_RUN}. Run again later to continue.", flush=True)
             break
 
         key = ordered_keys[q_idx]
@@ -530,7 +555,7 @@ async def add_phase(
                     timeout=CHECK_TIMEOUT,
                 )
             except (asyncio.TimeoutError, TimeoutError):
-                print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s ON RESOLVE] @{username} -> skipping in phase 2.")
+                print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s ON RESOLVE] @{username} -> skipping in phase 2.", flush=True)
                 q_idx += 1
                 continue
 
@@ -540,16 +565,19 @@ async def add_phase(
         input_user = InputUser(user_id=int(user_id), access_hash=int(access_hash))
 
         if DRY_RUN:
-            print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) -> {ADDED_USERS_FILE} and remove from queues.")
+            print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) -> {ADDED_USERS_FILE} and remove from queues.", flush=True)
             q_idx += 1
             await asyncio.sleep(0.5)
             continue
 
         try:
-            await client(InviteToChannelRequest(
-                channel=group_input,
-                users=[input_user],
-            ))
+            await asyncio.wait_for(
+                client(InviteToChannelRequest(
+                    channel=group_input,
+                    users=[input_user],
+                )),
+                timeout=15.0,
+            )
 
             finalize_added_user(
                 username=username,
@@ -560,21 +588,21 @@ async def add_phase(
             )
 
             session_added += 1
-            print(f"[ADDED #{session_added}] @{username} (id={user_id}) -> added to {ADDED_USERS_FILE} & removed from lists")
+            print(f"[ADDED #{session_added}] @{username} (id={user_id}) -> added to {ADDED_USERS_FILE} & removed from lists", flush=True)
             q_idx += 1
 
             if session_added < MAX_ADDS_PER_RUN:
                 if session_added % BATCH_SIZE == 0:
-                    print(f"[BATCH PAUSE] Sleeping {BATCH_PAUSE}s after {BATCH_SIZE} adds...")
+                    print(f"[BATCH PAUSE] Sleeping {BATCH_PAUSE}s after {BATCH_SIZE} adds...", flush=True)
                     await asyncio.sleep(BATCH_PAUSE)
                 else:
                     delay = random.uniform(MIN_ADD_DELAY, MAX_ADD_DELAY)
-                    print(f"[WAIT] Sleeping {delay:.1f}s before next add...")
+                    print(f"[WAIT] Sleeping {delay:.1f}s before next add...", flush=True)
                     await asyncio.sleep(delay)
 
         except FloodWaitError as exc:
             wait_sec = exc.seconds + 10
-            print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s before retrying @{username}...")
+            print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s before retrying @{username}...", flush=True)
             upsert_retryable_error(progress, username, "FloodWaitError", f"Add wait {exc.seconds}s", user_id=user_id)
             save_json(PROGRESS_FILE, progress)
             await asyncio.sleep(wait_sec)
@@ -588,7 +616,7 @@ async def add_phase(
                 user_id=user_id,
             )
             save_json(PROGRESS_FILE, progress)
-            print(f"[SKIP ADD] @{username} -> {reason}")
+            print(f"[SKIP ADD] @{username} -> {reason}", flush=True)
             q_idx += 1
             await asyncio.sleep(random.uniform(3, 6))
 
@@ -596,7 +624,7 @@ async def add_phase(
             err_name = type(exc).__name__
             upsert_retryable_error(progress, username, err_name, str(exc), user_id=user_id)
             save_json(PROGRESS_FILE, progress)
-            print(f"[TEMP ADD ERROR] @{username} ({err_name}): {exc}")
+            print(f"[TEMP ADD ERROR] @{username} ({err_name}): {exc}", flush=True)
             q_idx += 1
             await asyncio.sleep(random.uniform(10, 20))
 
@@ -609,7 +637,7 @@ async def add_phase(
                 user_id=user_id,
             )
             save_json(PROGRESS_FILE, progress)
-            print(f"[ADD ERROR] @{username} ({err_name}): {exc}")
+            print(f"[ADD ERROR] @{username} ({err_name}): {exc}", flush=True)
             q_idx += 1
             await asyncio.sleep(random.uniform(5, 10))
 
@@ -633,15 +661,16 @@ async def main():
     session_added = 0
 
     try:
-        print("[INFO] Connecting to Telegram...")
+        print("[INFO] Connecting to Telegram...", flush=True)
         await client.start()
-        print("[OK] Connected")
+        print("[OK] Connected", flush=True)
 
         group_target = resolve_group_target(TARGET_GROUP)
-        group_input = await client.get_input_entity(group_target)
+        group_input = await asyncio.wait_for(client.get_input_entity(group_target), timeout=15.0)
         print(
             f"[INFO] Target group: {group_target} | Remaining in {INPUT_FILE}: {len(usernames)} | "
-            f"RUN_MODE={RUN_MODE} | DRY_RUN={DRY_RUN}"
+            f"RUN_MODE={RUN_MODE} | DRY_RUN={DRY_RUN}",
+            flush=True,
         )
 
         if RUN_MODE in ("check", "both"):
@@ -650,20 +679,23 @@ async def main():
         if RUN_MODE in ("add", "both"):
             session_added = await add_phase(client, usernames, progress, added_users, group_input)
 
-        print("--------------------------------")
-        print("RUN FINISHED")
-        print("Pending valid queue:", len(progress["valid"]))
-        print("Added this run:", session_added)
-        print(f"Total in {ADDED_USERS_FILE}:", len(added_users))
-        print("Skipped:", len(progress["skipped"]))
-        print("Retryable errors:", len(progress["retryable_errors"]))
-        print("Failed:", len(progress["failed"]))
-        print("--------------------------------")
+        print("--------------------------------", flush=True)
+        print("RUN FINISHED", flush=True)
+        print("Pending valid queue:", len(progress["valid"]), flush=True)
+        print("Added this run:", session_added, flush=True)
+        print(f"Total in {ADDED_USERS_FILE}:", len(added_users), flush=True)
+        print("Skipped:", len(progress["skipped"]), flush=True)
+        print("Retryable errors:", len(progress["retryable_errors"]), flush=True)
+        print("Failed:", len(progress["failed"]), flush=True)
+        print("--------------------------------", flush=True)
 
     finally:
         if client.is_connected():
-            await client.disconnect()
-            print("[INFO] Disconnected")
+            try:
+                await asyncio.wait_for(client.disconnect(), timeout=5.0)
+                print("[INFO] Disconnected", flush=True)
+            except Exception as exc:
+                print(f"[WARN] Disconnect failed/timed out: {exc}", flush=True)
 
 
 if __name__ == "__main__":
