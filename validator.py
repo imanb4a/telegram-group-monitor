@@ -25,7 +25,7 @@ from telethon.tl.types import InputPeerUser, InputUser, User
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION = os.environ["TG_SESSION"]
-TARGET_GROUP = os.environ.get("TG_TARGET_GROUP", "cutimant")
+TARGET_GROUP = os.environ.get("TG_TARGET_GROUP", "").strip() or "cutimant"
 
 SESSION_NAME = StringSession(SESSION)
 
