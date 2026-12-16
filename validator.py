@@ -1,3 +1,5 @@
+
+
 import asyncio
 import json
 import os
@@ -31,21 +33,23 @@ SESSION_NAME = StringSession(SESSION)
 
 INPUT_FILE = "usernames.json"
 PROGRESS_FILE = "progress.json"
+ADDED_USERS_FILE = "added_users.json"
 
-# --- حالت اجرا ---
+# --- حالت اجرا و حذف از لیست‌ها ---
 # "check" = فقط چک و ذخیره valid در progress.json
 # "add"   = فقط ادد کردن کاربران موجود در valid به گروه
-# "both"  = ابتدا چک کامل انجام می‌شود و پس از آن ادد شروع می‌شود
+# "both"  = ابتدا چک انجام می‌شود و سپس ادد شروع می‌شود
 RUN_MODE = "both"
-DRY_RUN = False           # True = شبیه‌سازی ادد بدون دعوت واقعی | False = ادد واقعی
+DRY_RUN = False                       # True = شبیه‌سازی بدون ادد واقعی | False = ادد واقعی
+REMOVE_ADDED_FROM_INPUT_FILE = True   # True = حذف کاربر اددشده از usernames.json
 
-# --- تنظیمات تایم‌بندی ضدبلاک ---
+# --- تایم‌بندی ضدبلاک (حدود هر ۱۵ دقیقه ۱۰ نفر) ---
 CHECK_DELAY = 1.2         # وقفه بین چک کردن هر یوزرنیم (ثانیه)
-MIN_ADD_DELAY = 25        # حداقل وقفه بین دو ادد موفق (ثانیه)
-MAX_ADD_DELAY = 50        # حداکثر وقفه بین دو ادد موفق (ثانیه)
-BATCH_SIZE = 8            # تعداد ادد موفق در هر دسته
-BATCH_PAUSE = 360         # استراحت پس از هر دسته (۳۶۰ ثانیه = ۶ دقیقه)
-MAX_ADDS_PER_RUN = 30     # سقف ادد موفق در هر اجرا
+MIN_ADD_DELAY = 75        # حداقل وقفه بین دو ادد موفق (ثانیه)
+MAX_ADD_DELAY = 105       # حداکثر وقفه بین دو ادد موفق (ثانیه)
+BATCH_SIZE = 10           # هر ۱۰ ادد موفق یک دسته
+BATCH_PAUSE = 300         # استراحت اضافی پس از هر دسته ۱۰تایی (ثانیه)
+MAX_ADDS_PER_RUN = 30     # سقف ادد موفق در هر بار اجرا
 
 # قوانین یوزرنیم تلگرام: شروع با حرف انگلیسی، پایان با حرف یا عدد، طول ۵ تا ۳۲ کاراکتر، بدون __
 TG_USERNAME_REGEX = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{3,30}[a-zA-Z0-9]$")
@@ -87,64 +91,7 @@ def validate_username_format(raw_username: str) -> str:
     return cleaned
 
 
-def load_usernames() -> list[str]:
-    """بررسی ساختار usernames.json، اعتبارسنجی فرمت و حذف تکراری‌ها با حفظ ترتیب."""
-    if not os.path.exists(INPUT_FILE):
-        raise FileNotFoundError(f"فایل {INPUT_FILE} یافت نشد.")
-
-    try:
-        with open(INPUT_FILE, "r", encoding="utf-8") as file:
-            raw = json.load(file)
-    except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(f"مشکل در خواندن یا ساختار JSON فایل {INPUT_FILE}: {exc}") from exc
-
-    if not isinstance(raw, list) or len(raw) == 0:
-        raise ValueError("usernames.json باید یک لیست JSON غیرخالی باشد.")
-
-    result: list[str] = []
-    seen: set[str] = set()
-
-    for idx, item in enumerate(raw):
-        if not isinstance(item, str):
-            raise ValueError(f"آیتم ایندکس {idx} در {INPUT_FILE} باید رشته باشد.")
-
-        username = validate_username_format(item)
-        key = username.lower()
-        if key not in seen:
-            seen.add(key)
-            result.append(username)
-
-    return result
-
-
-def load_progress() -> dict:
-    default = {
-        "valid": [],
-        "added": [],
-        "skipped": [],
-        "retryable_errors": [],
-        "failed": [],
-    }
-    if not os.path.exists(PROGRESS_FILE):
-        return default
-
-    try:
-        with open(PROGRESS_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-    except (json.JSONDecodeError, OSError) as exc:
-        raise ValueError(f"فایل {PROGRESS_FILE} خراب یا نامعتبر است: {exc}") from exc
-
-    if not isinstance(data, dict):
-        raise ValueError(f"ساختار {PROGRESS_FILE} باید دیکشنری باشد.")
-
-    for key in default:
-        if key not in data or not isinstance(data[key], list):
-            data[key] = []
-
-    return data
-
-
-def save_json(path: str, data: dict) -> None:
+def save_json(path: str, data) -> None:
     """ذخیره اتمیک فایل JSON با فایل موقت، flush و fsync."""
     directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
@@ -175,6 +122,99 @@ def save_json(path: str, data: dict) -> None:
             except OSError:
                 pass
         raise
+
+
+def load_usernames() -> list[str]:
+    """بررسی ساختار usernames.json، اعتبارسنجی فرمت و حذف تکراری‌ها با حفظ ترتیب."""
+    if not os.path.exists(INPUT_FILE):
+        raise FileNotFoundError(f"فایل {INPUT_FILE} یافت نشد.")
+
+    try:
+        with open(INPUT_FILE, "r", encoding="utf-8") as file:
+            raw = json.load(file)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"مشکل در خواندن یا ساختار JSON فایل {INPUT_FILE}: {exc}") from exc
+
+    if not isinstance(raw, list):
+        raise ValueError("usernames.json باید یک لیست JSON باشد.")
+
+    result: list[str] = []
+    seen: set[str] = set()
+
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str):
+            raise ValueError(f"آیتم ایندکس {idx} در {INPUT_FILE} باید رشته باشد.")
+
+        username = validate_username_format(item)
+        key = username.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(username)
+
+    return result
+
+
+def remove_username_from_input_file(target_username: str) -> None:
+    """حذف یوزرنیم اددشده از فایل usernames.json با حفظ ترتیب باقی‌مانده‌ها."""
+    if not os.path.exists(INPUT_FILE):
+        return
+
+    with open(INPUT_FILE, "r", encoding="utf-8") as file:
+        raw = json.load(file)
+
+    if not isinstance(raw, list):
+        return
+
+    target_key = target_username.strip().lstrip("@").lower()
+    updated = [
+        item for item in raw
+        if not (isinstance(item, str) and item.strip().lstrip("@").lower() == target_key)
+    ]
+
+    save_json(INPUT_FILE, updated)
+
+
+def load_added_users() -> list[dict]:
+    if not os.path.exists(ADDED_USERS_FILE):
+        return []
+
+    try:
+        with open(ADDED_USERS_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"فایل {ADDED_USERS_FILE} خراب یا نامعتبر است: {exc}") from exc
+
+    if not isinstance(data, list):
+        raise ValueError(f"ساختار {ADDED_USERS_FILE} باید لیست باشد.")
+
+    return data
+
+
+def load_progress() -> dict:
+    default = {
+        "valid": [],
+        "added": [],
+        "skipped": [],
+        "retryable_errors": [],
+        "failed": [],
+    }
+    if not os.path.exists(PROGRESS_FILE):
+        return default
+
+    try:
+        with open(PROGRESS_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ValueError(f"فایل {PROGRESS_FILE} خراب یا نامعتبر است: {exc}") from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"ساختار {PROGRESS_FILE} باید دیکشنری باشد.")
+
+    for key in default:
+        if key not in data or not isinstance(data[key], list):
+            data[key] = []
+
+    return data
 
 
 def _item_username(entry) -> str | None:
@@ -213,6 +253,17 @@ def append_unique_entry(bucket: list, entry, username: str, user_id: int | None 
     return True
 
 
+def remove_from_valid(progress: dict, username: str, user_id: int | None = None) -> None:
+    u_key = username.strip().lstrip("@").lower()
+    progress["valid"] = [
+        item for item in progress["valid"]
+        if not (
+            (_item_username(item) and _item_username(item) == u_key)
+            or (user_id is not None and _item_user_id(item) is not None and _item_user_id(item) == user_id)
+        )
+    ]
+
+
 def upsert_retryable_error(progress: dict, username: str, error_type: str, detail: str, user_id: int | None = None) -> None:
     u_key = username.lower()
     now_str = utc_now_iso()
@@ -244,13 +295,41 @@ def remove_retryable_error(progress: dict, username: str) -> None:
     ]
 
 
-def get_permanently_handled_usernames(progress: dict) -> set[str]:
+def finalize_added_user(
+    username: str,
+    user_id: int,
+    progress: dict,
+    added_users: list[dict],
+    remove_from_input: bool = True,
+) -> None:
+    """هم کاربر را به added_users.json اضافه می‌کند و هم از لیست‌های انتظار/ورودی حذف می‌کند."""
+    added_record = {
+        "username": username,
+        "user_id": user_id,
+        "added_at": utc_now_iso(),
+    }
+    append_unique_entry(added_users, added_record, username, user_id=user_id)
+    append_unique_entry(progress["added"], added_record, username, user_id=user_id)
+    remove_from_valid(progress, username, user_id=user_id)
+    remove_retryable_error(progress, username)
+
+    save_json(ADDED_USERS_FILE, added_users)
+    save_json(PROGRESS_FILE, progress)
+    if remove_from_input:
+        remove_username_from_input_file(username)
+
+
+def get_permanently_handled_usernames(progress: dict, added_users: list[dict]) -> set[str]:
     handled: set[str] = set()
     for bucket_name in ("added", "skipped", "failed"):
         for item in progress[bucket_name]:
             u = _item_username(item)
             if u:
                 handled.add(u)
+    for item in added_users:
+        u = _item_username(item)
+        if u:
+            handled.add(u)
     return handled
 
 
@@ -278,14 +357,14 @@ async def resolve_user_entity(client: TelegramClient, username: str) -> tuple[Us
     return entity, input_user
 
 
-async def check_phase(client: TelegramClient, usernames: list[str], progress: dict) -> None:
+async def check_phase(client: TelegramClient, usernames: list[str], progress: dict, added_users: list[dict]) -> None:
     """مرحله ۱: بررسی و شناسایی کاربران معتبر با حفظ ترتیب فایل."""
     print("[PHASE 1] Starting username check...")
     index = 0
     while index < len(usernames):
         username = usernames[index]
         u_key = username.lower()
-        handled = get_permanently_handled_usernames(progress)
+        handled = get_permanently_handled_usernames(progress, added_users)
         known_valid = get_known_valid_usernames(progress)
 
         if u_key in handled or u_key in known_valid:
@@ -353,11 +432,17 @@ async def check_phase(client: TelegramClient, usernames: list[str], progress: di
             index += 1
             await asyncio.sleep(CHECK_DELAY)
 
-    print(f"[PHASE 1 DONE] Total valid users in progress: {len(progress['valid'])}")
+    print(f"[PHASE 1 DONE] Pending valid users in queue: {len(progress['valid'])}")
 
 
-async def add_phase(client: TelegramClient, usernames: list[str], progress: dict, group_input) -> int:
-    """مرحله ۲: ادد کردن کاربران تاییدشده (valid) به گروه با تایم‌بندی ضدبلاک."""
+async def add_phase(
+    client: TelegramClient,
+    usernames: list[str],
+    progress: dict,
+    added_users: list[dict],
+    group_input,
+) -> int:
+    """مرحله ۲: ادد کردن کاربران معتبر به گروه، افزودن به added_users.json و حذف از لیست‌ها."""
     print(f"[PHASE 2] Starting group invite phase (DRY_RUN={DRY_RUN})...")
     session_added = 0
 
@@ -367,7 +452,6 @@ async def add_phase(client: TelegramClient, usernames: list[str], progress: dict
         if u:
             valid_by_key[u] = item
 
-    # حفظ ترتیب اصلی کاربران در usernames.json و افزودن موارد valid خارج از ترتیب در صورت وجود
     ordered_keys = []
     seen_keys = set()
     for u in usernames:
@@ -386,15 +470,35 @@ async def add_phase(client: TelegramClient, usernames: list[str], progress: dict
             print(f"[CAP REACHED] Reached MAX_ADDS_PER_RUN={MAX_ADDS_PER_RUN}. Run again later to continue.")
             break
 
-        entry = valid_by_key[ordered_keys[q_idx]]
-        username = entry.get("username") or ordered_keys[q_idx]
+        key = ordered_keys[q_idx]
+        entry = valid_by_key.get(key)
+        if not entry:
+            q_idx += 1
+            continue
+
+        username = entry.get("username") or key
         user_id = _item_user_id(entry)
         access_hash = entry.get("access_hash")
 
-        already_added = is_duplicate_entry(progress["added"], username, user_id=user_id)
+        already_added = (
+            is_duplicate_entry(added_users, username, user_id=user_id)
+            or is_duplicate_entry(progress["added"], username, user_id=user_id)
+        )
         already_skipped = is_duplicate_entry(progress["skipped"], username, user_id=user_id)
 
-        if already_added or already_skipped:
+        if already_added:
+            if not DRY_RUN:
+                finalize_added_user(
+                    username=username,
+                    user_id=user_id or 0,
+                    progress=progress,
+                    added_users=added_users,
+                    remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
+                )
+            q_idx += 1
+            continue
+
+        if already_skipped:
             q_idx += 1
             continue
 
@@ -406,7 +510,7 @@ async def add_phase(client: TelegramClient, usernames: list[str], progress: dict
         input_user = InputUser(user_id=int(user_id), access_hash=int(access_hash))
 
         if DRY_RUN:
-            print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) to group.")
+            print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) -> {ADDED_USERS_FILE} and remove from queues.")
             q_idx += 1
             await asyncio.sleep(0.5)
             continue
@@ -417,17 +521,16 @@ async def add_phase(client: TelegramClient, usernames: list[str], progress: dict
                 users=[input_user],
             ))
 
-            session_added += 1
-            append_unique_entry(
-                progress["added"],
-                {"username": username, "user_id": user_id, "added_at": utc_now_iso()},
-                username,
-                user_id=user_id,
+            finalize_added_user(
+                username=username,
+                user_id=int(user_id),
+                progress=progress,
+                added_users=added_users,
+                remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
             )
-            remove_retryable_error(progress, username)
-            save_json(PROGRESS_FILE, progress)
 
-            print(f"[ADDED #{session_added}] @{username} (id={user_id})")
+            session_added += 1
+            print(f"[ADDED #{session_added}] @{username} (id={user_id}) -> added to {ADDED_USERS_FILE} & removed from lists")
             q_idx += 1
 
             if session_added < MAX_ADDS_PER_RUN:
@@ -489,6 +592,7 @@ async def main():
 
     usernames = load_usernames()
     progress = load_progress()
+    added_users = load_added_users()
 
     client = TelegramClient(
         SESSION_NAME,
@@ -506,21 +610,21 @@ async def main():
         group_target = resolve_group_target(TARGET_GROUP)
         group_input = await client.get_input_entity(group_target)
         print(
-            f"[INFO] Target group: {group_target} | Unique usernames: {len(usernames)} | "
+            f"[INFO] Target group: {group_target} | Remaining in {INPUT_FILE}: {len(usernames)} | "
             f"RUN_MODE={RUN_MODE} | DRY_RUN={DRY_RUN}"
         )
 
         if RUN_MODE in ("check", "both"):
-            await check_phase(client, usernames, progress)
+            await check_phase(client, usernames, progress, added_users)
 
         if RUN_MODE in ("add", "both"):
-            session_added = await add_phase(client, usernames, progress, group_input)
+            session_added = await add_phase(client, usernames, progress, added_users, group_input)
 
         print("--------------------------------")
         print("RUN FINISHED")
-        print("Valid resolved:", len(progress["valid"]))
+        print("Pending valid queue:", len(progress["valid"]))
         print("Added this run:", session_added)
-        print("Total added:", len(progress["added"]))
+        print(f"Total in {ADDED_USERS_FILE}:", len(added_users))
         print("Skipped:", len(progress["skipped"]))
         print("Retryable errors:", len(progress["retryable_errors"]))
         print("Failed:", len(progress["failed"]))
