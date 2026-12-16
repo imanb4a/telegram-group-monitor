@@ -25,7 +25,7 @@ from telethon.tl.types import InputPeerUser, InputUser, User
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION = os.environ["TG_SESSION"]
-TARGET_GROUP = os.environ.get("TG_TARGET_GROUP", "").strip() or "cutimant"
+TARGET_GROUP = os.environ.get("TG_TARGET_GROUP", "cutimant")
 
 SESSION_NAME = StringSession(SESSION)
 
@@ -367,34 +367,131 @@ async def main():
                 await asyncio.sleep(CHECK_DELAY)
 
         # مرحله ۲: ادد کردن کاربران معتبر به گروه با تایم‌بندی ضدبلاک
-        
-        # مرحله ۲: ساخت فهرست کاربران معتبر
         valid_queue = []
         valid_by_key = {}
-
         for item in progress["valid"]:
             u = _item_username(item)
             if u:
                 valid_by_key[u] = item
 
-        for username in usernames:
-            if username.lower() in valid_by_key:
-                valid_queue.append(valid_by_key[username.lower()])
+        for u in usernames:
+            if u.lower() in valid_by_key:
+                valid_queue.append(valid_by_key[u.lower()])
 
-        print("--------------------------------", flush=True)
-        print(f"TOTAL USERNAMES: {len(usernames)}", flush=True)
-        print(f"VALID USERNAMES: {len(valid_queue)}", flush=True)
-        print(f"ALREADY ADDED: {len(progress['added'])}", flush=True)
-        print(f"SKIPPED: {len(progress['skipped'])}", flush=True)
-        print(f"FAILED: {len(progress['failed'])}", flush=True)
-        print("VALIDATION FINISHED", flush=True)
-        print("--------------------------------", flush=True)
+        q_idx = 0
+        while q_idx < len(valid_queue):
+            if session_added >= MAX_ADDS_PER_RUN:
+                print(f"[CAP REACHED] Reached MAX_ADDS_PER_RUN={MAX_ADDS_PER_RUN}. Run again later to continue.")
+                break
 
-        save_json(PROGRESS_FILE, progress)
+            entry = valid_queue[q_idx]
+            username = entry["username"]
+            user_id = entry.get("user_id")
+            access_hash = entry.get("access_hash")
+
+            already_added = is_duplicate_entry(progress["added"], username, user_id=user_id)
+            already_skipped = is_duplicate_entry(progress["skipped"], username, user_id=user_id)
+
+            if already_added or already_skipped:
+                q_idx += 1
+                continue
+
+            if not access_hash or not user_id:
+                _, resolved_input = await resolve_user_entity(client, username)
+                user_id = resolved_input.user_id
+                access_hash = resolved_input.access_hash
+
+            input_user = InputUser(user_id=int(user_id), access_hash=int(access_hash))
+
+            if DRY_RUN:
+                print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) to group.")
+                q_idx += 1
+                await asyncio.sleep(0.5)
+                continue
+
+            try:
+                await client(InviteToChannelRequest(
+                    channel=group_input,
+                    users=[input_user],
+                ))
+
+                session_added += 1
+                append_unique_entry(
+                    progress["added"],
+                    {"username": username, "user_id": user_id, "added_at": utc_now_iso()},
+                    username,
+                    user_id=user_id,
+                )
+                remove_retryable_error(progress, username)
+                save_json(PROGRESS_FILE, progress)
+
+                print(f"[ADDED #{session_added}] @{username} (id={user_id})")
+                q_idx += 1
+
+                if session_added < MAX_ADDS_PER_RUN:
+                    if session_added % BATCH_SIZE == 0:
+                        print(f"[BATCH PAUSE] Sleeping {BATCH_PAUSE}s after {BATCH_SIZE} adds...")
+                        await asyncio.sleep(BATCH_PAUSE)
+                    else:
+                        delay = random.uniform(MIN_ADD_DELAY, MAX_ADD_DELAY)
+                        print(f"[WAIT] Sleeping {delay:.1f}s before next add...")
+                        await asyncio.sleep(delay)
+
+            except FloodWaitError as exc:
+                wait_sec = exc.seconds + 10
+                print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s before retrying @{username}...")
+                upsert_retryable_error(progress, username, "FloodWaitError", f"Add wait {exc.seconds}s", user_id=user_id)
+                save_json(PROGRESS_FILE, progress)
+                await asyncio.sleep(wait_sec)
+
+            except PERMANENT_SKIP_ERRORS as exc:
+                reason = type(exc).__name__
+                append_unique_entry(
+                    progress["skipped"],
+                    {"username": username, "user_id": user_id, "reason": reason, "at": utc_now_iso()},
+                    username,
+                    user_id=user_id,
+                )
+                save_json(PROGRESS_FILE, progress)
+                print(f"[SKIP ADD] @{username} -> {reason}")
+                q_idx += 1
+                await asyncio.sleep(random.uniform(3, 6))
+
+            except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+                err_name = type(exc).__name__
+                upsert_retryable_error(progress, username, err_name, str(exc), user_id=user_id)
+                save_json(PROGRESS_FILE, progress)
+                print(f"[TEMP ADD ERROR] @{username} ({err_name}): {exc}")
+                q_idx += 1
+                await asyncio.sleep(random.uniform(10, 20))
+
+            except Exception as exc:
+                err_name = type(exc).__name__
+                append_unique_entry(
+                    progress["failed"],
+                    {"username": username, "user_id": user_id, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
+                    username,
+                    user_id=user_id,
+                )
+                save_json(PROGRESS_FILE, progress)
+                print(f"[ADD ERROR] @{username} ({err_name}): {exc}")
+                q_idx += 1
+                await asyncio.sleep(random.uniform(5, 10))
+
+        print("--------------------------------")
+        print("RUN FINISHED")
+        print("Valid resolved:", len(progress["valid"]))
+        print("Added this run:", session_added)
+        print("Total added:", len(progress["added"]))
+        print("Skipped:", len(progress["skipped"]))
+        print("Retryable errors:", len(progress["retryable_errors"]))
+        print("Failed:", len(progress["failed"]))
+        print("--------------------------------")
 
     finally:
-        await client.disconnect()
-        print("[INFO] Telegram disconnected", flush=True)
+        if client.is_connected():
+            await client.disconnect()
+            print("[INFO] Disconnected")
 
 
 if __name__ == "__main__":
