@@ -1,9 +1,13 @@
 
 import json
 import os
+from datetime import datetime, timezone
 
 MEMBERS_FILE = "members.json"
 USERNAMES_FILE = "usernames.json"
+ADDED_FILE = "added_users.json"
+
+LIMIT = 50
 
 
 def load_json(filename, default):
@@ -26,39 +30,90 @@ def save_json(filename, data):
     os.replace(temp, filename)
 
 
+def parse_date(value):
+    try:
+        return datetime.fromisoformat(
+            value.replace("Z", "+00:00")
+        )
+    except (ValueError, TypeError, AttributeError):
+        return datetime.min.replace(tzinfo=timezone.utc)
+
+
 def main():
     members = load_json(MEMBERS_FILE, {})
+    added = load_json(ADDED_FILE, [])
 
-    unique_members = {}
+    if not isinstance(members, dict):
+        raise ValueError("ساختار members.json نامعتبر است.")
+
+    added_ids = set()
+    added_usernames = set()
+
+    for item in added:
+        if isinstance(item, dict):
+            if item.get("user_id") is not None:
+                added_ids.add(str(item["user_id"]))
+            if item.get("username"):
+                added_usernames.add(
+                    str(item["username"]).lstrip("@").lower()
+                )
+        elif isinstance(item, str):
+            added_usernames.add(item.lstrip("@").lower())
+
+    ranked = []
 
     for key, info in members.items():
+        if not isinstance(info, dict):
+            continue
+
         user_id = str(info.get("id") or key)
-
-        if user_id not in unique_members:
-            unique_members[user_id] = info
-
-    ranked_users = []
-
-    for info in unique_members.values():
         username = info.get("username")
 
         if not username:
             continue
 
-        ranked_users.append((
-            int(info.get("message_count", 0)),
-            "@" + username.lstrip("@")
-        ))
+        username = str(username).strip().lstrip("@")
+        username_key = username.lower()
 
-    ranked_users.sort(key=lambda item: item[0], reverse=True)
+        if user_id in added_ids or username_key in added_usernames:
+            continue
 
-    usernames = [username for count, username in ranked_users]
+        ranked.append({
+            "id": user_id,
+            "username": username,
+            "last_seen": parse_date(info.get("last_seen")),
+        })
 
-    save_json(USERNAMES_FILE, usernames)
+    ranked.sort(
+        key=lambda item: item["last_seen"],
+        reverse=True,
+    )
+
+    selected = []
+    seen_ids = set()
+    seen_usernames = set()
+
+    for item in ranked:
+        if item["id"] in seen_ids:
+            continue
+
+        if item["username"].lower() in seen_usernames:
+            continue
+
+        selected.append("@" + item["username"])
+        seen_ids.add(item["id"])
+        seen_usernames.add(item["username"].lower())
+
+        if len(selected) == LIMIT:
+            break
+
+    save_json(USERNAMES_FILE, selected)
 
     print("--------------------------------")
-    print("تعداد یوزرنیم‌ها:", len(usernames))
-    print("مرتب‌سازی از بیشترین پیام به کمترین")
+    print("آخرین کاربران فعال گروه")
+    print("تعداد انتخاب‌شده:", len(selected))
+    print("تعداد حذف‌شده به دلیل سابقه ادد:", len(added_ids))
+    print("فایل خروجی:", USERNAMES_FILE)
     print("--------------------------------")
 
 
