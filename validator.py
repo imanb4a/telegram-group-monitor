@@ -39,7 +39,7 @@ ADDED_USERS_FILE = "added_users.json"
 # "both"  = ابتدا چک انجام می‌شود و سپس ادد شروع می‌شود
 RUN_MODE = "both"
 DRY_RUN = False                       # True = شبیه‌سازی بدون ادد واقعی | False = ادد واقعی
-REMOVE_ADDED_FROM_INPUT_FILE = True   # True = حذف کاربر اددشده از usernames.json
+REMOVE_ADDED_FROM_INPUT_FILE = True   # True = حذف کاربر ثبت‌شده از usernames.json
 
 # --- تایم‌بندی ضدبلاک (حدود هر ۱۵ دقیقه ۱۰ نفر) ---
 CHECK_TIMEOUT = 10.0    # حداکثر زمان مجاز چک هر یوزرنیم (ثانیه)
@@ -487,7 +487,7 @@ async def add_phase(
     added_users: list[dict],
     group_input,
 ) -> int:
-    """مرحله ۲: ادد کردن کاربران معتبر به گروه، افزودن به added_users.json و حذف از لیست‌ها."""
+    """مرحله ۲: ادد کردن کاربران معتبر به گروه، ثبت در added و حذف از لیست‌ها (حتی در صورت عدم ادد)."""
     print(f"[PHASE 2] Starting group invite phase (DRY_RUN={DRY_RUN})...", flush=True)
     session_added = 0
 
@@ -539,6 +539,7 @@ async def add_phase(
                     progress=progress,
                     added_users=added_users,
                     remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
+                    source="already_added",
                 )
             q_idx += 1
             continue
@@ -554,24 +555,35 @@ async def add_phase(
                     username,
                     timeout=CHECK_TIMEOUT,
                 )
-            except (asyncio.TimeoutError, TimeoutError):
-                print(f"[TIMEOUT > {CHECK_TIMEOUT:.0f}s ON RESOLVE] @{username} -> skipping in phase 2.", flush=True)
+                user_id = resolved_user.id
+                access_hash = resolved_input.access_hash
+            except Exception as exc:
+                err_name = type(exc).__name__
+                print(f"[RESOLVE ERROR -> RECORDED IN ADDED] @{username} ({err_name}): {exc}", flush=True)
+                if not DRY_RUN:
+                    finalize_added_user(
+                        username=username,
+                        user_id=user_id,
+                        progress=progress,
+                        added_users=added_users,
+                        remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
+                        source=f"resolve_failed:{err_name}",
+                    )
+                    session_added += 1
                 q_idx += 1
+                await asyncio.sleep(random.uniform(3, 6))
                 continue
-
-            user_id = resolved_user.id
-            access_hash = resolved_input.access_hash
 
         input_user = InputUser(user_id=int(user_id), access_hash=int(access_hash))
 
         if DRY_RUN:
-            print(f"[DRY-RUN ADD] Would invite @{username} (id={user_id}) -> {ADDED_USERS_FILE} and remove from queues.", flush=True)
+            print(f"[DRY-RUN ADD] Would process @{username} (id={user_id}) -> {ADDED_USERS_FILE} and remove from queues.", flush=True)
             q_idx += 1
             await asyncio.sleep(0.5)
             continue
 
         try:
-            await asyncio.wait_for(
+            updates_result = await asyncio.wait_for(
                 client(InviteToChannelRequest(
                     channel=group_input,
                     users=[input_user],
@@ -579,16 +591,29 @@ async def add_phase(
                 timeout=15.0,
             )
 
+            missing_ids: set[int] = set()
+            for missing in getattr(updates_result, "missing_invitees", []) or []:
+                m_uid = getattr(missing, "user_id", None)
+                if m_uid is not None:
+                    missing_ids.add(int(m_uid))
+
+            was_missing = int(user_id) in missing_ids
+
             finalize_added_user(
                 username=username,
                 user_id=int(user_id),
                 progress=progress,
                 added_users=added_users,
                 remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
+                source="missing_invitee" if was_missing else "invited",
             )
 
             session_added += 1
-            print(f"[ADDED #{session_added}] @{username} (id={user_id}) -> added to {ADDED_USERS_FILE} & removed from lists", flush=True)
+            if was_missing:
+                print(f"[RECORDED IN ADDED (MISSING) #{session_added}] @{username} (id={user_id})", flush=True)
+            else:
+                print(f"[ADDED #{session_added}] @{username} (id={user_id})", flush=True)
+
             q_idx += 1
 
             if session_added < MAX_ADDS_PER_RUN:
@@ -602,44 +627,23 @@ async def add_phase(
 
         except FloodWaitError as exc:
             wait_sec = exc.seconds + 10
-            print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s before retrying @{username}...", flush=True)
-            upsert_retryable_error(progress, username, "FloodWaitError", f"Add wait {exc.seconds}s", user_id=user_id)
-            save_json(PROGRESS_FILE, progress)
+            print(f"[FLOOD WAIT ON ADD] {exc.seconds}s requested. Sleeping {wait_sec}s...", flush=True)
             await asyncio.sleep(wait_sec)
-
-        except PERMANENT_SKIP_ERRORS as exc:
-            reason = type(exc).__name__
-            append_unique_entry(
-                progress["skipped"],
-                {"username": username, "user_id": user_id, "reason": reason, "at": utc_now_iso()},
-                username,
-                user_id=user_id,
-            )
-            save_json(PROGRESS_FILE, progress)
-            print(f"[SKIP ADD] @{username} -> {reason}", flush=True)
-            q_idx += 1
-            await asyncio.sleep(random.uniform(3, 6))
-
-        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
-            err_name = type(exc).__name__
-            upsert_retryable_error(progress, username, err_name, str(exc), user_id=user_id)
-            save_json(PROGRESS_FILE, progress)
-            print(f"[TEMP ADD ERROR] @{username} ({err_name}): {exc}", flush=True)
-            q_idx += 1
-            await asyncio.sleep(random.uniform(10, 20))
 
         except Exception as exc:
             err_name = type(exc).__name__
-            append_unique_entry(
-                progress["failed"],
-                {"username": username, "user_id": user_id, "error_type": err_name, "error": str(exc), "at": utc_now_iso()},
-                username,
+            finalize_added_user(
+                username=username,
                 user_id=user_id,
+                progress=progress,
+                added_users=added_users,
+                remove_from_input=REMOVE_ADDED_FROM_INPUT_FILE,
+                source=f"failed:{err_name}",
             )
-            save_json(PROGRESS_FILE, progress)
-            print(f"[ADD ERROR] @{username} ({err_name}): {exc}", flush=True)
+            session_added += 1
+            print(f"[RECORDED IN ADDED (ERROR) #{session_added}] @{username} ({err_name}): {exc}", flush=True)
             q_idx += 1
-            await asyncio.sleep(random.uniform(5, 10))
+            await asyncio.sleep(random.uniform(3, 6))
 
     return session_added
 
