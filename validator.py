@@ -367,16 +367,7 @@ async def main():
                 await asyncio.sleep(CHECK_DELAY)
 
         # مرحله ۲: ادد کردن کاربران معتبر به گروه با تایم‌بندی ضدبلاک
-        valid_queue = []
-        valid_by_key = {}
-        for item in progress["valid"]:
-            u = _item_username(item)
-            if u:
-                valid_by_key[u] = item
-
-        for u in usernames:
-            if u.lower() in valid_by_key:
-            
+        
         # مرحله ۲: ساخت فهرست کاربران معتبر
         valid_queue = []
         valid_by_key = {}
@@ -387,9 +378,8 @@ async def main():
                 valid_by_key[u] = item
 
         for username in usernames:
-            key = username.lower()
-            if key in valid_by_key:
-                valid_queue.append(valid_by_key[key])
+            if username.lower() in valid_by_key:
+                valid_queue.append(valid_by_key[username.lower()])
 
         print("--------------------------------", flush=True)
         print(f"TOTAL USERNAMES: {len(usernames)}", flush=True)
@@ -397,7 +387,6 @@ async def main():
         print(f"ALREADY ADDED: {len(progress['added'])}", flush=True)
         print(f"SKIPPED: {len(progress['skipped'])}", flush=True)
         print(f"FAILED: {len(progress['failed'])}", flush=True)
-        print(f"DRY RUN: {DRY_RUN}", flush=True)
         print("VALIDATION FINISHED", flush=True)
         print("--------------------------------", flush=True)
 
@@ -409,9 +398,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except Exception as exc:
-        print(f"[FATAL ERROR] {type(exc).__name__}: {exc}", flush=True)
-        raise
-
+    asyncio.run(main())
