@@ -1,161 +1,156 @@
 
 import json
 import os
-from datetime import datetime, timezone
+import tempfile
 
 MEMBERS_FILE = "members.json"
 USERNAMES_FILE = "usernames.json"
 ADDED_FILE = "added_users.json"
 
-LIMIT = 50
+MAX_NEW_PER_RUN = 50
 
 
-def load_json(filename, default):
-    if not os.path.exists(filename):
+def load_json(path, default):
+    if not os.path.exists(path):
         return default
 
     try:
-        with open(filename, "r", encoding="utf-8") as file:
+        with open(path, "r", encoding="utf-8") as file:
             return json.load(file)
     except (json.JSONDecodeError, OSError):
+        print(f"WARNING: Could not read {path}; using an empty default.")
         return default
 
 
-def save_json(filename, data):
-    temp = filename + ".tmp"
+def save_json(path, data):
+    directory = os.path.dirname(path) or "."
+    fd, temp_path = tempfile.mkstemp(
+        dir=directory,
+        prefix=".tmp_",
+        suffix=".json"
+    )
 
-    with open(temp, "w", encoding="utf-8") as file:
-        json.dump(data, file, ensure_ascii=False, indent=2)
-
-    os.replace(temp, filename)
-
-
-def parse_date(value):
     try:
-        result = datetime.fromisoformat(
-            value.replace("Z", "+00:00")
-        )
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
 
-        if result.tzinfo is None:
-            result = result.replace(tzinfo=timezone.utc)
+        os.replace(temp_path, path)
 
-        return result
-
-    except (ValueError, TypeError, AttributeError):
-        return datetime.min.replace(tzinfo=timezone.utc)
+    except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
 
 
 def normalize_username(value):
     if not isinstance(value, str):
         return ""
 
-    return value.strip().lstrip("@").lower()
+    value = value.strip().lstrip("@").lower()
+
+    if not value:
+        return ""
+
+    return value
+
+
+def get_added_usernames(data):
+    result = set()
+
+    if isinstance(data, list):
+        entries = data
+    elif isinstance(data, dict):
+        entries = data.values()
+    else:
+        entries = []
+
+    for entry in entries:
+        if isinstance(entry, str):
+            username = normalize_username(entry)
+        elif isinstance(entry, dict):
+            username = normalize_username(entry.get("username", ""))
+        else:
+            username = ""
+
+        if username:
+            result.add(username)
+
+    return result
+
+
+def get_member_records(data):
+    if isinstance(data, dict):
+        return list(data.values())
+
+    if isinstance(data, list):
+        return data
+
+    return []
 
 
 def main():
-    members = load_json(MEMBERS_FILE, {})
-    added = load_json(ADDED_FILE, [])
-    old_usernames = load_json(USERNAMES_FILE, [])
+    members_data = load_json(MEMBERS_FILE, {})
+    usernames_data = load_json(USERNAMES_FILE, [])
+    added_data = load_json(ADDED_FILE, [])
 
-    if not isinstance(members, dict):
-        raise ValueError("ساختار members.json نامعتبر است.")
+    if not isinstance(usernames_data, list):
+        print("WARNING: usernames.json was not a list. Starting a new queue.")
+        usernames_data = []
 
-    if not isinstance(added, list):
-        added = []
+    # Preserve all usernames already waiting in the queue.
+    queue = []
+    queued = set()
 
-    if not isinstance(old_usernames, list):
-        old_usernames = []
+    for item in usernames_data:
+        username = normalize_username(
+            item.get("username", "") if isinstance(item, dict) else item
+        )
 
-    # کاربران قبلاً اضافه‌شده
-    added_ids = set()
-    added_usernames = set()
+        if username and username not in queued:
+            queue.append(username)
+            queued.add(username)
 
-    for item in added:
-        if isinstance(item, dict):
-            if item.get("user_id") is not None:
-                added_ids.add(str(item["user_id"]))
+    added_usernames = get_added_usernames(added_data)
 
-            username = normalize_username(item.get("username"))
-            if username:
-                added_usernames.add(username)
+    # Collect new usernames from monitored members.
+    candidates = []
 
-        elif isinstance(item, str):
-            username = normalize_username(item)
-            if username:
-                added_usernames.add(username)
-
-    # یوزرنیم‌های موجود در فهرست قبلی
-    old_set = {
-        normalize_username(item)
-        for item in old_usernames
-        if normalize_username(item)
-    }
-
-    ranked = []
-
-    for key, info in members.items():
-        if not isinstance(info, dict):
+    for member in get_member_records(members_data):
+        if not isinstance(member, dict):
             continue
 
-        user_id = str(info.get("id") or key)
-        username = normalize_username(info.get("username"))
+        username = normalize_username(member.get("username", ""))
 
         if not username:
             continue
 
-        # حذف افراد قبلاً اضافه‌شده
-        if user_id in added_ids:
+        if username in queued or username in added_usernames:
             continue
 
-        if username in added_usernames:
-            continue
+        candidates.append(member)
 
-        # حذف یوزرنیم‌های فهرست قبلی
-        if username in old_set:
-            continue
-
-        ranked.append({
-            "id": user_id,
-            "username": username,
-            "last_seen": parse_date(info.get("last_seen")),
-        })
-
-    # جدیدترین پیام‌ها در اولویت هستند
-    ranked.sort(
-        key=lambda item: item["last_seen"],
-        reverse=True,
+    # Newest activity first.
+    candidates.sort(
+        key=lambda item: str(item.get("last_seen", "")),
+        reverse=True
     )
 
-    selected = []
-    seen_ids = set()
-    seen_usernames = set()
+    added_count = 0
 
-    for item in ranked:
-        if item["id"] in seen_ids:
-            continue
+    for member in candidates[:MAX_NEW_PER_RUN]:
+        username = normalize_username(member.get("username", ""))
 
-        if item["username"] in seen_usernames:
-            continue
+        if username and username not in queued:
+            queue.append(username)
+            queued.add(username)
+            added_count += 1
 
-        selected.append("@" + item["username"])
-
-        seen_ids.add(item["id"])
-        seen_usernames.add(item["username"])
-
-        if len(selected) >= LIMIT:
-            break
-
-    save_json(USERNAMES_FILE, selected)
+    save_json(USERNAMES_FILE, queue)
 
     print("--------------------------------")
-    print("MONITOR MEMBER MANAGER")
-    print("--------------------------------")
-    print("کل اعضای ثبت‌شده:", len(members))
-    print("اعضای دارای یوزرنیم:", len(ranked))
-    print("تعداد یوزرنیم‌های قدیمی:", len(old_set))
-    print("تعداد افراد قبلاً اضافه‌شده:", len(added_ids))
-    print("تعداد انتخاب‌شده:", len(selected))
-    print("فایل خروجی:", USERNAMES_FILE)
+    print(f"Existing queued usernames: {len(queue) - added_count}")
+    print(f"New usernames added: {added_count}")
+    print(f"Total usernames in queue: {len(queue)}")
     print("--------------------------------")
 
 
